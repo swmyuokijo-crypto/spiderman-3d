@@ -1,0 +1,6 @@
+{
+  "name": "Паук: Нью-Йорк 3D",
+  "description": "Полноценная 3D-игра в открытом городе в стиле Нью-Йорка с физикой раскачивания на паутине, бегом по стенам, сражениями, заданиями, трафиком, сменой дня/ночи и погоды.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
