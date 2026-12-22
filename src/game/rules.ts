@@ -1,4 +1,4 @@
-import type { BuildingCollider, EnemyType, Vec3, WebAnchorCandidate } from './types';
+import type { BuildingCollider, EnemyType, SuitId, Vec3, WebAnchorCandidate, WindTunnel } from './types';
 
 export interface PlayerPhysicsInput {
   pos: Vec3;
@@ -46,10 +46,6 @@ export function vecNormalize(v: Vec3): Vec3 {
   return { x: v.x / len, y: v.y / len, z: v.z / len };
 }
 
-/**
- * Resolves Spider-Man sphere/cylinder collisions against building AABBs and the ground.
- * Also reports adjacent wall normal (for wall running) and underside/ceiling normal.
- */
 export function resolveWorldCollisions(
   player: PlayerPhysicsInput,
   buildings: BuildingCollider[],
@@ -68,7 +64,6 @@ export function resolveWorldCollisions(
   const r = player.radius;
   const h = player.height;
 
-  // Keep player within the playable island / river seawall
   const maxCoord = cityBoundary - r;
   if (x > maxCoord) {
     x = maxCoord;
@@ -85,21 +80,18 @@ export function resolveWorldCollisions(
     if (vz < 0) vz = 0;
   }
 
-  // Ground plane
   if (y <= 0) {
     y = 0;
     if (vy < 0) vy = 0;
     grounded = true;
   }
 
-  // Check building AABBs
   const wallDetectPad = 0.55;
   let bestWallDist = Infinity;
 
   for (let i = 0; i < buildings.length; i++) {
     const b = buildings[i];
 
-    // Quick broad-phase rejection
     if (
       x + r + wallDetectPad < b.minX ||
       x - r - wallDetectPad > b.maxX ||
@@ -111,7 +103,6 @@ export function resolveWorldCollisions(
       continue;
     }
 
-    // Check underside ceiling attachment for bridge/overhang colliders (minY > 0.5)
     if (b.minY > 0.5 && x + r * 0.7 > b.minX && x - r * 0.7 < b.maxX && z + r * 0.7 > b.minZ && z - r * 0.7 < b.maxZ) {
       if (y + h >= b.minY - 0.45 && y < b.minY && vy >= -1) {
         ceilingNormal = { x: 0, y: -1, z: 0 };
@@ -172,7 +163,6 @@ export function resolveWorldCollisions(
         hitBuildingId = b.id;
       }
     } else if (bestWallDist > 0 && overlapY) {
-      // Soft proximity detection so wall running engages cleanly when close to a facade
       if (overlapZ) {
         const dLeft = Math.abs(x + r - b.minX);
         const dRight = Math.abs(b.maxX - (x - r));
@@ -212,14 +202,127 @@ export function resolveWorldCollisions(
   };
 }
 
+export interface VehicleColliderBox {
+  x: number;
+  z: number;
+  axis: 'x' | 'z';
+  length: number;
+  width: number;
+  height: number;
+  vx: number;
+  vz: number;
+}
+
+export interface VehicleCollisionResult {
+  pos: Vec3;
+  vel: Vec3;
+  grounded: boolean;
+  onVehicle: boolean;
+  carryVel: Vec3;
+  hitSide: boolean;
+}
+
 /**
- * Selects the best web-swing anchor point on a nearby building facade ahead of the player.
+ * Resolves solid collisions between the player and moving/parked traffic vehicles.
+ * Supports standing & riding on top of moving car roofs and smooth side push-off without ghosting.
  */
+export function resolveVehicleCollisions(
+  player: PlayerPhysicsInput,
+  vehicles: VehicleColliderBox[]
+): VehicleCollisionResult {
+  let x = player.pos.x;
+  let y = player.pos.y;
+  let z = player.pos.z;
+  let vx = player.vel.x;
+  let vy = player.vel.y;
+  let vz = player.vel.z;
+  let grounded = false;
+  let onVehicle = false;
+  let carryVx = 0;
+  let carryVz = 0;
+  let hitSide = false;
+  const r = player.radius;
+  const h = player.height;
+
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    const halfX = v.axis === 'x' ? v.length * 0.5 : v.width * 0.5;
+    const halfZ = v.axis === 'z' ? v.length * 0.5 : v.width * 0.5;
+    const minX = v.x - halfX;
+    const maxX = v.x + halfX;
+    const minZ = v.z - halfZ;
+    const maxZ = v.z + halfZ;
+    const roofY = v.height;
+
+    if (x + r <= minX || x - r >= maxX || z + r <= minZ || z - r >= maxZ) continue;
+    if (y >= roofY + 0.16 || y + h <= 0.05) continue;
+
+    // Land/ride solidly on top of car roof
+    if (y >= roofY - 0.55 && vy <= 4.5) {
+      y = roofY;
+      if (vy < 0) vy = 0;
+      grounded = true;
+      onVehicle = true;
+      carryVx = v.vx;
+      carryVz = v.vz;
+      continue;
+    }
+
+    // Side/front/rear push-out so Spider-Man never ghosts through cars!
+    const penL = x + r - minX;
+    const penR = maxX - (x - r);
+    const penF = z + r - minZ;
+    const penB = maxZ - (z - r);
+    const minPen = Math.min(penL, penR, penF, penB);
+    hitSide = true;
+
+    if (minPen === penL) {
+      x = minX - r;
+      if (vx > v.vx) vx = v.vx - 2.2;
+    } else if (minPen === penR) {
+      x = maxX + r;
+      if (vx < v.vx) vx = v.vx + 2.2;
+    } else if (minPen === penF) {
+      z = minZ - r;
+      if (vz > v.vz) vz = v.vz - 2.2;
+    } else {
+      z = maxZ + r;
+      if (vz < v.vz) vz = v.vz + 2.2;
+    }
+  }
+
+  return {
+    pos: { x, y, z },
+    vel: { x: vx, y: vy, z: vz },
+    grounded,
+    onVehicle,
+    carryVel: { x: carryVx, y: 0, z: carryVz },
+    hitSide,
+  };
+}
+
+/**
+ * Computes realistic dynamic 3D braided silk web points with initial whip-snap wave
+ * and gravity catenary sag that pulls taut under tension.
+ */
+export function computeWebCurveOffset(u: number, dist: number, elapsedSinceShoot: number, tautFactor: number): { sagY: number; whipSide: number; whipUp: number } {
+  const env = Math.sin(Math.PI * clamp(u, 0, 1));
+  const slack = clamp(1 - tautFactor, 0, 1);
+  // Subtle natural catenary gravity droop when newly shot or slack
+  const sagY = -env * (0.4 + slack * Math.min(4.2, dist * 0.085));
+  // Rapid whip-wave traveling from wrist toward skyscraper facade in first 0.28s
+  const waveDecay = Math.exp(-Math.max(0, elapsedSinceShoot) * 10.5);
+  const phase = elapsedSinceShoot * 32 - u * 13;
+  const whipSide = Math.sin(phase) * env * waveDecay * Math.min(1.6, dist * 0.045);
+  const whipUp = Math.cos(phase * 0.85) * env * waveDecay * Math.min(0.9, dist * 0.025);
+  return { sagY, whipSide, whipUp };
+}
+
 export function findBestWebAnchor(
   playerPos: Vec3,
   forwardDir: Vec3,
   buildings: BuildingCollider[],
-  maxRange = 88,
+  maxRange = 92,
   minHeightOffset = 8
 ): WebAnchorCandidate | null {
   const fwd = vecNormalize(forwardDir);
@@ -229,12 +332,10 @@ export function findBestWebAnchor(
     const b = buildings[i];
     if (b.height < 14) continue;
 
-    // Closest point on the building's XZ footprint to the player
     const cx = clamp(playerPos.x, b.minX, b.maxX);
     const cz = clamp(playerPos.z, b.minZ, b.maxZ);
 
-    // Choose a high anchor height suitable for pendulum swing
-    const idealY = clamp(playerPos.y + 20, Math.max(b.minY + 14, minHeightOffset + 12), b.maxY - 2.5);
+    const idealY = clamp(playerPos.y + 22, Math.max(b.minY + 14, minHeightOffset + 12), b.maxY - 2.5);
     if (idealY <= playerPos.y + 2.5 && b.maxY <= playerPos.y + 4) continue;
 
     const anchorPoint: Vec3 = { x: cx, y: idealY, z: cz };
@@ -244,7 +345,6 @@ export function findBestWebAnchor(
     if (dist < 7 || dist > maxRange) continue;
 
     const dir = { x: toAnchor.x / dist, y: toAnchor.y / dist, z: toAnchor.z / dist };
-    // Prefer anchors in front of the camera/movement direction and comfortably elevated
     const alignment = vecDot({ x: dir.x, y: 0, z: dir.z }, { x: fwd.x, y: 0, z: fwd.z });
     if (alignment < -0.15) continue;
 
@@ -253,7 +353,6 @@ export function findBestWebAnchor(
     const score = alignment * 3.0 + idealDistFactor * 1.8 + clamp(heightGain / 35, 0, 1.4);
 
     if (!best || score > best.score) {
-      // Determine facade normal
       let nx = 0;
       let nz = 0;
       if (Math.abs(cx - b.minX) < 0.05) nx = -1;
@@ -274,9 +373,6 @@ export function findBestWebAnchor(
   return best;
 }
 
-/**
- * Applies realistic pendulum constraint forces when Spider-Man is swinging on a web line.
- */
 export function applyPendulumSwingStep(
   pos: Vec3,
   vel: Vec3,
@@ -291,18 +387,15 @@ export function applyPendulumSwingStep(
   let vy = vel.y - gravity * dt;
   let vz = vel.z;
 
-  // Player pump thrust while swinging
-  const pumpForce = boost ? 28 : 18;
+  const pumpForce = boost ? 32 : 20;
   vx += forwardInput.x * pumpForce * dt;
   vz += forwardInput.z * pumpForce * dt;
 
-  // Gentle reel-in near the bottom of the arc to prevent ground scraping
   let targetRope = ropeLength;
   if (pos.y < 6.5 && targetRope > 14) {
     targetRope = Math.max(12, targetRope - 18 * dt);
   }
 
-  // Predict next position
   let px = pos.x + vx * dt;
   let py = pos.y + vy * dt;
   let pz = pos.z + vz * dt;
@@ -317,12 +410,10 @@ export function applyPendulumSwingStep(
     const ny = dy / dist;
     const nz = dz / dist;
 
-    // Snap radially onto taut web sphere
     px = anchor.x + nx * targetRope;
     py = anchor.y + ny * targetRope;
     pz = anchor.z + nz * targetRope;
 
-    // Remove outward radial velocity (preserve tangential swing momentum!)
     const radialSpeed = vx * nx + vy * ny + vz * nz;
     if (radialSpeed > 0) {
       vx -= radialSpeed * nx;
@@ -330,12 +421,11 @@ export function applyPendulumSwingStep(
       vz -= radialSpeed * nz;
     }
 
-    // Subtle swing conservation boost so swinging feels thrilling and effortless
     const speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
-    const minSwingSpeed = boost ? 32 : 20;
-    const maxSwingSpeed = boost ? 58 : 44;
+    const minSwingSpeed = boost ? 35 : 22;
+    const maxSwingSpeed = boost ? 64 : 48;
     if (speed < minSwingSpeed && speed > 0.5) {
-      const add = (minSwingSpeed - speed) * 1.8 * dt;
+      const add = (minSwingSpeed - speed) * 2.0 * dt;
       vx += (vx / speed) * add;
       vy += (vy / speed) * add;
       vz += (vz / speed) * add;
@@ -347,8 +437,7 @@ export function applyPendulumSwingStep(
     }
   }
 
-  // Subtle air drag
-  const drag = Math.exp(-0.14 * dt);
+  const drag = Math.exp(-0.12 * dt);
   vx *= drag;
   vz *= drag;
 
@@ -360,38 +449,106 @@ export function applyPendulumSwingStep(
 }
 
 /**
- * Computes launch velocity when releasing a web swing so players arc gracefully through the skyline.
+ * Spider-Man 2 Web Wings aerodynamic glide physics.
+ * Converts altitude gently into high-speed horizontal soaring through skyscrapers.
  */
+export function applyWebWingsGlideStep(
+  vel: Vec3,
+  camForwardXZ: Vec3,
+  turnInputX: number,
+  pitchInputY: number,
+  boost: boolean,
+  dt: number
+): Vec3 {
+  const fwd = vecNormalize({ x: camForwardXZ.x, y: 0, z: camForwardXZ.z });
+  const rightX = -fwd.z;
+  const rightZ = fwd.x;
+
+  const currentSpeed = Math.hypot(vel.x, vel.z);
+  const targetSpeed = boost ? 54 : clamp(Math.max(currentSpeed, 30), 28, 46);
+  const desiredVx = (fwd.x + rightX * turnInputX * 0.48) * targetSpeed;
+  const desiredVz = (fwd.z + rightZ * turnInputX * 0.48) * targetSpeed;
+
+  const vx = damp(vel.x, desiredVx, 4.2, dt);
+  const vz = damp(vel.z, desiredVz, 4.2, dt);
+
+  // Subtle dive if pushing down, crisp flat glide otherwise
+  const targetVy = pitchInputY < -0.15 ? -14 : boost ? -1.4 : -2.6;
+  const vy = damp(vel.y, targetVy, 5.5, dt);
+
+  return { x: vx, y: vy, z: vz };
+}
+
+/**
+ * Detects whether the player is flying inside an elevated Spider-Man 2 Wind Tunnel.
+ */
+export function findActiveWindTunnel(pos: Vec3, tunnels: WindTunnel[]): WindTunnel | null {
+  for (let i = 0; i < tunnels.length; i++) {
+    const t = tunnels[i];
+    const relX = pos.x - t.start.x;
+    const relY = pos.y - t.start.y;
+    const relZ = pos.z - t.start.z;
+    const proj = relX * t.dir.x + relY * t.dir.y + relZ * t.dir.z;
+    if (proj < -4 || proj > t.length + 4) continue;
+    const closestX = t.start.x + t.dir.x * proj;
+    const closestY = t.start.y + t.dir.y * proj;
+    const closestZ = t.start.z + t.dir.z * proj;
+    const dist = Math.hypot(pos.x - closestX, pos.y - closestY, pos.z - closestZ);
+    if (dist <= t.radius) return t;
+  }
+  return null;
+}
+
 export function computeWebReleaseBoost(vel: Vec3, isJumpRelease: boolean): Vec3 {
   const horizSpeed = Math.sqrt(vel.x * vel.x + vel.z * vel.z);
-  const upBoost = isJumpRelease ? 17.5 : clamp(horizSpeed * 0.28 + 4.5, 5, 13.5);
-  const forwardMult = isJumpRelease ? 1.18 : 1.08;
+  const upBoost = isJumpRelease ? 19.5 : clamp(horizSpeed * 0.3 + 5.0, 5.5, 15);
+  const forwardMult = isJumpRelease ? 1.22 : 1.1;
   return {
     x: vel.x * forwardMult,
-    y: Math.max(vel.y + upBoost * 0.65, upBoost),
+    y: Math.max(vel.y + upBoost * 0.7, upBoost),
     z: vel.z * forwardMult,
   };
 }
 
-/**
- * Calculates melee hit damage & combo multiplier for Spider-Man's 3-hit combo chain.
- */
-export function calculateComboDamage(comboStep: 1 | 2 | 3, currentCombo: number, isAirStrike = false): number {
-  const base = comboStep === 3 ? 34 : comboStep === 2 ? 22 : 16;
-  const airBonus = isAirStrike ? 12 : 0;
-  const comboMult = 1 + Math.min(currentCombo, 20) * 0.04;
+export function calculateComboDamage(comboStep: 1 | 2 | 3 | 4, currentCombo: number, isAirStrike = false): number {
+  const base = comboStep === 4 ? 42 : comboStep === 3 ? 32 : comboStep === 2 ? 22 : 16;
+  const airBonus = isAirStrike ? 14 : 0;
+  const comboMult = 1 + Math.min(currentCombo, 25) * 0.04;
   return Math.round((base + airBonus) * comboMult);
+}
+
+export function getSpecialAbilityStats(suit: SuitId): { damage: number; radius: number; cooldown: number; colorHex: number } {
+  switch (suit) {
+    case 'symbiote':
+      return { damage: 72, radius: 11.5, cooldown: 9.0, colorHex: 0xa855f7 };
+    case 'miles':
+      return { damage: 64, radius: 12.5, cooldown: 8.5, colorHex: 0x38bdf8 };
+    case 'advanced':
+    default:
+      return { damage: 48, radius: 13.5, cooldown: 7.5, colorHex: 0xf8fafc };
+  }
+}
+
+export function applyFocusHeal(hp: number, maxHp: number, focus: number, cost = 40, healAmount = 45): { hp: number; focus: number; healed: boolean } {
+  if (focus < cost || hp >= maxHp) {
+    return { hp, focus, healed: false };
+  }
+  return {
+    hp: Math.min(maxHp, hp + healAmount),
+    focus: Math.max(0, focus - cost),
+    healed: true,
+  };
 }
 
 export function getEnemyMaxHp(type: EnemyType): number {
   switch (type) {
     case 'heavy':
-      return 120;
+      return 135;
     case 'shooter':
-      return 55;
+      return 60;
     case 'bruiser':
     default:
-      return 70;
+      return 75;
   }
 }
 
@@ -412,9 +569,8 @@ export function getScoreWithCombo(basePoints: number, combo: number): number {
 }
 
 export function computeFallDamage(impactSpeed: number): number {
-  // Spider-Man absorbs huge falls effortlessly — only extreme terminal slams deal minor scratch damage
-  if (impactSpeed < 56) return 0;
-  return Math.round(clamp((impactSpeed - 56) * 0.35, 0, 14));
+  if (impactSpeed < 62) return 0;
+  return Math.round(clamp((impactSpeed - 62) * 0.3, 0, 12));
 }
 
 export function formatTimeClock(normalizedHour: number): string {
@@ -423,3 +579,21 @@ export function formatTimeClock(normalizedHour: number): string {
   const mm = Math.floor((h24 - hh) * 60);
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
+
+export function getColorGradeLabel(mode: 'cinema' | 'neon' | 'natural'): string {
+  if (mode === 'cinema') return 'Кино';
+  if (mode === 'neon') return 'Неон';
+  return 'Натур.';
+}
+
+export function computeRoadSurfaceParams(weather: 'clear' | 'rain' | 'fog' | 'storm'): {
+  roughness: number;
+  metalness: number;
+  wetness: number;
+} {
+  if (weather === 'storm') return { roughness: 0.16, metalness: 0.56, wetness: 1.0 };
+  if (weather === 'rain') return { roughness: 0.22, metalness: 0.48, wetness: 0.85 };
+  if (weather === 'fog') return { roughness: 0.54, metalness: 0.18, wetness: 0.28 };
+  return { roughness: 0.84, metalness: 0.08, wetness: 0.0 };
+}
+

@@ -1,30 +1,44 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GameAudio } from './audio';
-import { animateSpiderMan, createEnemyRig, createSpiderManRig } from './character';
+import { animateSpiderMan, applySuit, createEnemyRig, createSpiderManRig } from './character';
 import type { EnemyRig, SpiderManRig } from './character';
 import { buildCity } from './city';
 import type { CityBuildResult } from './city';
 import {
+  applyFocusHeal,
   applyPendulumSwingStep,
+  applyWebWingsGlideStep,
   calculateComboDamage,
   clamp,
   computeFallDamage,
+  computeRoadSurfaceParams,
+  computeWebCurveOffset,
   computeWebReleaseBoost,
   damp,
+  findActiveWindTunnel,
   findBestWebAnchor,
   formatTimeClock,
+  getColorGradeLabel,
   getDistrictName,
   getEnemyMaxHp,
   getScoreWithCombo,
+  getSpecialAbilityStats,
   lerp,
+  resolveVehicleCollisions,
   resolveWorldCollisions,
 } from './rules';
+import type { VehicleColliderBox } from './rules';
+import { createCinematicPostFx } from './postfx';
+import type { CinematicPostFx } from './postfx';
+import { createSkyDome } from './sky';
+import type { SkyDomeRig } from './sky';
 import { loadProgress, saveProgress } from './storage';
 import { createCityTextures } from './textures';
 import type { CityTextures } from './textures';
 import type {
   ActiveMissionInfo,
+  ColorGradeMode,
   EnemyType,
   GameOverSnapshot,
   GameSettings,
@@ -32,10 +46,11 @@ import type {
   HudSnapshot,
   MissionType,
   SavedProgress,
+  SuitId,
   Vec3,
   WebAnchorCandidate,
 } from './types';
-import { CITY_HALF_EXTENT } from './types';
+import { CITY_HALF_EXTENT, SUIT_META } from './types';
 
 export interface MobileInputState {
   moveX: number; // -1..1
@@ -48,6 +63,9 @@ export interface MobileInputState {
   webZipPressed: boolean;
   attackPressed: boolean;
   dodgePressed: boolean;
+  glideTogglePressed: boolean;
+  specialPressed: boolean;
+  healPressed: boolean;
 }
 
 interface EnemyEntity {
@@ -94,9 +112,92 @@ interface EngineCallbacks {
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
+const _tan = new THREE.Vector3();
+const _side = new THREE.Vector3();
+const _upLocal = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 const _dummy = new THREE.Object3D();
 const _proj = new THREE.Vector3();
+const WEB_SEGMENTS = 22;
+const WEB_RADIAL = 6;
+
+function createDynamicRopeGeometry(): THREE.BufferGeometry {
+  const ringVerts = WEB_RADIAL + 1;
+  const vertCount = (WEB_SEGMENTS + 1) * ringVerts;
+  const positions = new Float32Array(vertCount * 3);
+  const indices: number[] = [];
+  for (let i = 0; i < WEB_SEGMENTS; i++) {
+    for (let j = 0; j < WEB_RADIAL; j++) {
+      const a = i * ringVerts + j;
+      const b = a + 1;
+      const c = (i + 1) * ringVerts + j;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
+function updateDynamicRopeMesh(
+  mesh: THREE.Mesh,
+  start: THREE.Vector3,
+  end: THREE.Vector3,
+  elapsed: number,
+  tautFactor: number,
+  radiusStart: number,
+  radiusEnd: number,
+  braidPositions?: Float32Array
+): void {
+  const posAttr = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  const arr = posAttr.array as Float32Array;
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const dz = end.z - start.z;
+  const dist = Math.hypot(dx, dy, dz);
+  if (dist < 0.05) {
+    mesh.visible = false;
+    return;
+  }
+
+  _tan.set(dx / dist, dy / dist, dz / dist);
+  if (Math.abs(_tan.y) > 0.92) _side.set(1, 0, 0).cross(_tan).normalize();
+  else _side.copy(_up).cross(_tan).normalize();
+  _upLocal.copy(_tan).cross(_side).normalize();
+
+  const ringVerts = WEB_RADIAL + 1;
+  for (let i = 0; i <= WEB_SEGMENTS; i++) {
+    const u = i / WEB_SEGMENTS;
+    const off = computeWebCurveOffset(u, dist, elapsed, tautFactor);
+    const cx = start.x + dx * u + _side.x * off.whipSide + _upLocal.x * off.whipUp;
+    const cy = start.y + dy * u + off.sagY + _side.y * off.whipSide + _upLocal.y * off.whipUp;
+    const cz = start.z + dz * u + _side.z * off.whipSide + _upLocal.z * off.whipUp;
+
+    const r = radiusStart + (radiusEnd - radiusStart) * u;
+    const baseIdx = i * ringVerts;
+    for (let j = 0; j <= WEB_RADIAL; j++) {
+      const a = (j / WEB_RADIAL) * Math.PI * 2;
+      const ca = Math.cos(a) * r;
+      const sa = Math.sin(a) * r;
+      const vi = (baseIdx + j) * 3;
+      arr[vi] = cx + _side.x * ca + _upLocal.x * sa;
+      arr[vi + 1] = cy + _side.y * ca + _upLocal.y * sa;
+      arr[vi + 2] = cz + _side.z * ca + _upLocal.z * sa;
+    }
+
+    if (braidPositions) {
+      const spiralA = u * dist * 1.45 - elapsed * 14;
+      const sr = r * 2.15;
+      const bi = i * 3;
+      braidPositions[bi] = cx + _side.x * Math.cos(spiralA) * sr + _upLocal.x * Math.sin(spiralA) * sr;
+      braidPositions[bi + 1] = cy + _side.y * Math.cos(spiralA) * sr + _upLocal.y * Math.sin(spiralA) * sr;
+      braidPositions[bi + 2] = cz + _side.z * Math.cos(spiralA) * sr + _upLocal.z * Math.sin(spiralA) * sr;
+    }
+  }
+  posAttr.needsUpdate = true;
+}
 
 function detectSoftwareGl(): boolean {
   try {
@@ -130,22 +231,43 @@ export class SpiderManEngine {
   private fog!: THREE.FogExp2;
 
   private textures!: CityTextures;
+  private skyDome!: SkyDomeRig;
+  private postFx: CinematicPostFx | null = null;
   private city!: CityBuildResult;
   private spiderRig!: SpiderManRig;
   private audio = new GameAudio();
 
-  // Web line & anchor indicator visuals
+  // Cached atmosphere factors for post-FX
+  private currentNightFactor = 0.2;
+  private currentWetness = 0.0;
+
+  // Dynamic curved braided 3D silk web visuals + impact rosette + anchor marker
   private webLineMesh!: THREE.Mesh;
+  private webBraidLine!: THREE.Line;
+  private webBraidPositions!: Float32Array;
+  private webSplatMesh!: THREE.Mesh;
+  private webAnchorMarker!: THREE.Mesh;
   private zipLineMesh!: THREE.Mesh;
+  private zipLeftMesh!: THREE.Mesh;
   private zipLineTimer = 0;
   private zipTarget = new THREE.Vector3();
+  private zipAnchorNormal = new THREE.Vector3(0, 0, 1);
+  private swingElapsed = 0;
+  private swingAnchorNormal = new THREE.Vector3(0, 0, 1);
+  private vehicleBumpCooldown = 0;
   private missionBeacon!: THREE.Group;
+  private shockwaveRing!: THREE.Mesh;
+  private shockwaveTimer = 0;
+  private shockwaveMaxRadius = 12;
+  private speedLines!: THREE.LineSegments;
+  private speedLinePositions!: Float32Array;
 
   // Pooled particle system (InstancedMesh)
   private particles: Particle[] = [];
   private particleInst!: THREE.InstancedMesh;
   private rainLines!: THREE.LineSegments;
   private rainPositions!: Float32Array;
+  private splashRings: Array<{ mesh: THREE.Mesh; phase: number }> = [];
   private lightningTimer = 6;
   private lightningFlash = 0;
 
@@ -172,9 +294,13 @@ export class SpiderManEngine {
   private doubleJumpReady = true;
   private isWallRunning = false;
   private isCeilingHanging = false;
+  private isGliding = false;
+  private inWindTunnel = false;
+  private bankAngle = 0;
   private wallNormal = new THREE.Vector3();
   private squashY = 1;
   private lastAirSpeed = 0;
+  private glideHoldTimer = 0;
 
   // Web swinging state
   private isSwinging = false;
@@ -185,19 +311,26 @@ export class SpiderManEngine {
   private currentAnchorCandidate: WebAnchorCandidate | null = null;
   private webZipCooldown = 0;
 
-  // Combat state
+  // Combat & Spider-Man 2 abilities state
   private hp = 100;
   private maxHp = 100;
   private stamina = 100;
   private maxStamina = 100;
+  private focus = 40;
+  private maxFocus = 100;
   private combo = 0;
   private comboTimer = 0;
-  private attackStep: 1 | 2 | 3 = 1;
+  private attackStep: 1 | 2 | 3 | 4 = 1;
   private attackTimer = 0;
   private attackCooldown = 0;
   private dodgeTimer = 0;
   private dodgeCooldown = 0;
   private hurtTimer = 0;
+  private specialCooldown = 0;
+  private specialMaxCooldown = 7.5;
+  private spiderSenseActive = false;
+  private spiderSenseSoundTimer = 0;
+  private suit: SuitId = 'advanced';
   private score = 0;
   private missionsCompleted = 0;
   private crimesStopped = 0;
@@ -231,6 +364,9 @@ export class SpiderManEngine {
   private attackWasPressed = false;
   private webZipWasPressed = false;
   private dodgeWasPressed = false;
+  private glideToggleWasPressed = false;
+  private specialWasPressed = false;
+  private healWasPressed = false;
   private mobileInput: MobileInputState = {
     moveX: 0,
     moveY: 0,
@@ -242,6 +378,9 @@ export class SpiderManEngine {
     webZipPressed: false,
     attackPressed: false,
     dodgePressed: false,
+    glideTogglePressed: false,
+    specialPressed: false,
+    healPressed: false,
   };
 
   private lastHudEmit = 0;
@@ -258,6 +397,8 @@ export class SpiderManEngine {
     this.score = this.progress.score;
     this.missionsCompleted = this.progress.missionsCompleted;
     this.crimesStopped = this.progress.crimesStopped;
+    this.suit = settings.suit || 'advanced';
+    this.specialMaxCooldown = getSpecialAbilityStats(this.suit).cooldown;
     this.isSoftwareGl = detectSoftwareGl();
 
     this.initScene();
@@ -268,9 +409,48 @@ export class SpiderManEngine {
   }
 
   public updateSettings(settings: GameSettings): void {
+    const suitChanged = settings.suit && settings.suit !== this.suit;
     this.settings = settings;
     this.audio.setMuted(settings.controls.muted);
     this.applyGraphicsSettings();
+    if (suitChanged && settings.suit) {
+      this.setSuit(settings.suit);
+    }
+  }
+
+  public setSuit(suit: SuitId): void {
+    if (!this.spiderRig || !this.textures) return;
+    this.suit = suit;
+    this.settings = { ...this.settings, suit };
+    applySuit(this.spiderRig, suit, this.textures);
+    const meta = SUIT_META[suit];
+    const stats = getSpecialAbilityStats(suit);
+    this.specialMaxCooldown = stats.cooldown;
+    (this.webLineMesh.material as THREE.MeshBasicMaterial).color.setHex(meta.webHex);
+    (this.webBraidLine.material as THREE.LineBasicMaterial).color.setHex(meta.webHex);
+    (this.webSplatMesh.material as THREE.MeshBasicMaterial).color.setHex(meta.webHex);
+    (this.zipLineMesh.material as THREE.MeshBasicMaterial).color.setHex(meta.webHex);
+    (this.zipLeftMesh.material as THREE.MeshBasicMaterial).color.setHex(meta.webHex);
+    if (this.gameState === 'playing' || this.gameState === 'title') {
+      this.audio.playSuitSwitch();
+      this.spawnParticles(this.playerPos.clone().add(new THREE.Vector3(0, 1.15, 0)), 16, stats.colorHex, 4.2, 0.28);
+    }
+    if (this.gameState === 'playing') {
+      this.showToast(`Костюм: ${meta.name} (${meta.abilityName})`, 'info', 2.4);
+      this.emitHud();
+    }
+  }
+
+  public triggerHeal(): void {
+    if (this.gameState === 'playing') this.healWasPressed = true;
+  }
+
+  public triggerSpecial(): void {
+    if (this.gameState === 'playing') this.specialWasPressed = true;
+  }
+
+  public toggleGlide(): void {
+    if (this.gameState === 'playing') this.glideToggleWasPressed = true;
   }
 
   public getMobileInputRef(): MobileInputState {
@@ -293,8 +473,12 @@ export class SpiderManEngine {
       if (this.hp <= 0) {
         this.resetRunStats(false);
       }
+      if (this.activeMission && this.missionBeacon) {
+        this.missionBeacon.visible = true;
+      }
       this.showToast('Удерживайте E или ЛКМ для полёта на паутине', 'info', 4.5);
     } else {
+      if (this.missionBeacon) this.missionBeacon.visible = false;
       document.exitPointerLock?.();
       this.audio.updateAmbience(0, this.settings.graphics.weather, false);
     }
@@ -337,6 +521,17 @@ export class SpiderManEngine {
     this.showToast(`Погода: ${labels[order[idx]]}`, 'info', 2.2);
   }
 
+  public cycleColorGrade(): void {
+    const order: ColorGradeMode[] = ['cinema', 'neon', 'natural'];
+    const cur = this.settings.graphics.colorGrade || 'cinema';
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    this.settings = {
+      ...this.settings,
+      graphics: { ...this.settings.graphics, colorGrade: next },
+    };
+    this.showToast(`Цветокоррекция: ${getColorGradeLabel(next)}`, 'info', 2.0);
+  }
+
   private showToast(text: string, kind: 'info' | 'success' | 'danger' = 'info', duration = 3): void {
     this.toastText = text;
     this.toastKind = kind;
@@ -346,6 +541,7 @@ export class SpiderManEngine {
   private resetRunStats(wipeCollectibles: boolean): void {
     this.hp = this.maxHp;
     this.stamina = this.maxStamina;
+    this.focus = 40;
     this.combo = 0;
     this.comboTimer = 0;
     this.timeSurvived = 0;
@@ -355,10 +551,19 @@ export class SpiderManEngine {
     this.camYaw = 0;
     this.camPitch = 0.2;
     this.isSwinging = false;
+    this.isGliding = false;
+    this.inWindTunnel = false;
     this.isWallRunning = false;
     this.isCeilingHanging = false;
+    this.spiderSenseActive = false;
+    this.specialCooldown = 0;
+    this.bankAngle = 0;
     this.webLineMesh.visible = false;
+    this.webBraidLine.visible = false;
+    this.webSplatMesh.visible = false;
+    this.webAnchorMarker.visible = false;
     this.zipLineMesh.visible = false;
+    this.zipLeftMesh.visible = false;
     this.hurtTimer = 0;
     this.dodgeTimer = 0;
     this.attackTimer = 0;
@@ -404,10 +609,14 @@ export class SpiderManEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x283a56);
-    this.fog = new THREE.FogExp2(0x3a4d66, 0.0022);
+    this.fog = new THREE.FogExp2(0x3a4d66, 0.0021);
     this.scene.fog = this.fog;
 
-    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.25, 950);
+    // Custom GLSL atmospheric sky dome with sun halo, clouds, and night stars
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome.mesh);
+
+    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.25, 1100);
     this.camera.position.copy(this.camPos);
 
     // Studio environment reflections (PMREM RoomEnvironment — zero external HDR!)
@@ -416,10 +625,10 @@ export class SpiderManEngine {
     pmrem.dispose();
 
     // Warm/Cool 3-point lighting rig (1 shadow caster max)
-    this.hemiLight = new THREE.HemisphereLight(0x9ec5f0, 0x3b3340, 0.9);
+    this.hemiLight = new THREE.HemisphereLight(0x9ec5f0, 0x3b3340, 0.92);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffcf94, 2.2);
+    this.sunLight = new THREE.DirectionalLight(0xffcf94, 2.3);
     this.sunLight.position.set(110, 140, -90);
     this.sunLight.castShadow = !this.isSoftwareGl && this.settings.graphics.shadows;
     this.sunLight.shadow.mapSize.set(1024, 1024);
@@ -435,38 +644,90 @@ export class SpiderManEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x7caee8, 0.55);
+    this.rimLight = new THREE.DirectionalLight(0x7caee8, 0.65);
     this.rimLight.position.set(-80, 60, 100);
     this.scene.add(this.rimLight);
 
-    this.callbacks.onLoadProgress(42, 'Создание текстур Нью-Йорка...');
+    this.callbacks.onLoadProgress(42, 'Создание PBR-текстур Нью-Йорка...');
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createCityTextures(this.isSoftwareGl ? 1 : maxAniso);
 
-    this.callbacks.onLoadProgress(68, 'Строительство небоскрёбов и трафика...');
+    this.callbacks.onLoadProgress(68, 'Строительство небоскрёбов и аэропотоков...');
     this.city = buildCity(this.textures, this.progress.collectiblesFound);
     this.scene.add(this.city.group);
 
-    this.callbacks.onLoadProgress(84, 'Подготовка костюма Человека-паука...');
+    this.callbacks.onLoadProgress(84, 'Подготовка костюмов Spider-Man 2...');
     this.spiderRig = createSpiderManRig(this.textures);
+    applySuit(this.spiderRig, this.suit, this.textures);
     this.spiderRig.root.position.copy(this.playerPos);
     this.scene.add(this.spiderRig.root);
 
-    // Web swing silk beam (cylinder aligned between hand & anchor)
-    const webGeo = new THREE.CylinderGeometry(0.045, 0.032, 1, 6);
-    webGeo.translate(0, 0.5, 0);
-    webGeo.rotateX(Math.PI / 2);
-    const webMat = new THREE.MeshBasicMaterial({ color: 0xf4f7fb });
-    this.webLineMesh = new THREE.Mesh(webGeo, webMat);
+    // Dynamic multi-segment braided curved 3D silk web lines (whip-wave + catenary sag!)
+    const webMat = new THREE.MeshBasicMaterial({ color: SUIT_META[this.suit].webHex, side: THREE.DoubleSide });
+    this.webLineMesh = new THREE.Mesh(createDynamicRopeGeometry(), webMat);
     this.webLineMesh.visible = false;
     this.webLineMesh.frustumCulled = false;
     this.scene.add(this.webLineMesh);
 
-    const zipMat = new THREE.MeshBasicMaterial({ color: 0xe2f0ff, transparent: true, opacity: 0.92 });
-    this.zipLineMesh = new THREE.Mesh(webGeo.clone(), zipMat);
+    this.webBraidPositions = new Float32Array((WEB_SEGMENTS + 1) * 3);
+    const braidGeo = new THREE.BufferGeometry();
+    braidGeo.setAttribute('position', new THREE.BufferAttribute(this.webBraidPositions, 3));
+    const braidMat = new THREE.LineBasicMaterial({ color: SUIT_META[this.suit].webHex, transparent: true, opacity: 0.65 });
+    this.webBraidLine = new THREE.Line(braidGeo, braidMat);
+    this.webBraidLine.visible = false;
+    this.webBraidLine.frustumCulled = false;
+    this.scene.add(this.webBraidLine);
+
+    const splatMat = new THREE.MeshBasicMaterial({
+      map: this.textures.webSplat,
+      color: SUIT_META[this.suit].webHex,
+      transparent: true,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.webSplatMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 1.75), splatMat);
+    this.webSplatMesh.visible = false;
+    this.scene.add(this.webSplatMesh);
+
+    const markerMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.webAnchorMarker = new THREE.Mesh(new THREE.RingGeometry(0.68, 0.92, 24), markerMat);
+    this.webAnchorMarker.visible = false;
+    this.scene.add(this.webAnchorMarker);
+
+    const zipMat = new THREE.MeshBasicMaterial({ color: SUIT_META[this.suit].webHex, transparent: true, opacity: 0.92, side: THREE.DoubleSide });
+    this.zipLineMesh = new THREE.Mesh(createDynamicRopeGeometry(), zipMat);
     this.zipLineMesh.visible = false;
     this.zipLineMesh.frustumCulled = false;
     this.scene.add(this.zipLineMesh);
+
+    this.zipLeftMesh = new THREE.Mesh(createDynamicRopeGeometry(), zipMat.clone());
+    this.zipLeftMesh.visible = false;
+    this.zipLeftMesh.frustumCulled = false;
+    this.scene.add(this.zipLeftMesh);
+
+    // Expanding Special Ability Shockwave Ring
+    const swGeo = new THREE.RingGeometry(0.75, 1.0, 32);
+    const swMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.shockwaveRing = new THREE.Mesh(swGeo, swMat);
+    this.shockwaveRing.rotation.x = -Math.PI / 2;
+    this.shockwaveRing.visible = false;
+    this.scene.add(this.shockwaveRing);
 
     // Mission beacon pillar
     this.missionBeacon = new THREE.Group();
@@ -540,6 +801,55 @@ export class SpiderManEngine {
     this.rainLines.visible = false;
     this.scene.add(this.rainLines);
 
+    // Pooled asphalt raindrop splash ripple rings around player during rain/storm
+    const splashGeo = new THREE.RingGeometry(0.18, 0.28, 16);
+    splashGeo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 18; i++) {
+      const sMat = new THREE.MeshBasicMaterial({
+        color: 0xdbeafe,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      });
+      const rMesh = new THREE.Mesh(splashGeo, sMat);
+      rMesh.visible = false;
+      this.scene.add(rMesh);
+      this.splashRings.push({ mesh: rMesh, phase: i / 18 });
+    }
+
+    // High-speed aerodynamic wind speedlines around player while swinging / gliding / wind tunnels
+    const slCount = 52;
+    this.speedLinePositions = new Float32Array(slCount * 6);
+    for (let i = 0; i < slCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const rad = 3.5 + Math.random() * 9.5;
+      const zOff = (Math.random() - 0.5) * 28;
+      const idx = i * 6;
+      this.speedLinePositions[idx] = Math.cos(a) * rad;
+      this.speedLinePositions[idx + 1] = Math.sin(a) * rad * 0.65;
+      this.speedLinePositions[idx + 2] = zOff;
+      this.speedLinePositions[idx + 3] = this.speedLinePositions[idx];
+      this.speedLinePositions[idx + 4] = this.speedLinePositions[idx + 1];
+      this.speedLinePositions[idx + 5] = zOff + 4.5;
+    }
+    const slGeo = new THREE.BufferGeometry();
+    slGeo.setAttribute('position', new THREE.BufferAttribute(this.speedLinePositions, 3));
+    const slMat = new THREE.LineBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.35,
+      blending: THREE.AdditiveBlending,
+    });
+    this.speedLines = new THREE.LineSegments(slGeo, slMat);
+    this.speedLines.frustumCulled = false;
+    this.speedLines.visible = false;
+    this.scene.add(this.speedLines);
+
+    // GPU-only Cinematic Post-Processing (UnrealBloom + GTA 6 Split-Tone Film Grade)
+    if (!this.isSoftwareGl) {
+      this.postFx = createCinematicPostFx(this.renderer, this.scene, this.camera, width, height);
+    }
+
     this.applyGraphicsSettings();
     this.updateAtmosphere(0);
     this.spawnNextMission();
@@ -570,7 +880,12 @@ export class SpiderManEngine {
     this.renderer.setPixelRatio(targetPr);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.settings.graphics.shadows && q !== 'low';
     this.sunLight.castShadow = this.renderer.shadowMap.enabled;
-    this.scene.environmentIntensity = this.settings.graphics.reflections ? 1.0 : 0.35;
+    this.scene.environmentIntensity = this.settings.graphics.reflections ? 1.15 : 0.4;
+    if (this.postFx) {
+      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      this.postFx.resize(w, h, targetPr);
+    }
   }
 
   private bindEvents(): void {
@@ -581,6 +896,7 @@ export class SpiderManEngine {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
+      this.postFx?.resize(w, h, this.renderer.getPixelRatio());
     };
     this.resizeObserver = new ResizeObserver(onResize);
     this.resizeObserver.observe(this.container);
@@ -619,6 +935,12 @@ export class SpiderManEngine {
     if (this.gameState === 'title') {
       if (code === 'Enter' || code === 'Space') {
         this.startNewGame();
+      } else if (code === 'Digit1') {
+        this.setSuit('advanced');
+      } else if (code === 'Digit2') {
+        this.setSuit('symbiote');
+      } else if (code === 'Digit3') {
+        this.setSuit('miles');
       }
       return;
     }
@@ -644,10 +966,23 @@ export class SpiderManEngine {
       this.cycleWeather();
       return;
     }
+    if (code === 'KeyJ' && this.gameState === 'playing') {
+      this.cycleColorGrade();
+      return;
+    }
+
+    if (this.gameState === 'playing') {
+      if (code === 'Digit1') this.setSuit('advanced');
+      else if (code === 'Digit2') this.setSuit('symbiote');
+      else if (code === 'Digit3') this.setSuit('miles');
+    }
 
     if (code === 'KeyF' && !this.keys.has(code)) this.attackWasPressed = true;
     if (code === 'KeyQ' && !this.keys.has(code)) this.webZipWasPressed = true;
     if (code === 'KeyC' && !this.keys.has(code)) this.dodgeWasPressed = true;
+    if (code === 'KeyV' && !this.keys.has(code)) this.glideToggleWasPressed = true;
+    if (code === 'KeyG' && !this.keys.has(code)) this.specialWasPressed = true;
+    if (code === 'KeyH' && !this.keys.has(code)) this.healWasPressed = true;
 
     this.keys.add(code);
   };
@@ -780,7 +1115,7 @@ export class SpiderManEngine {
       };
       this.missionBeacon.position.set(mx, 0, mz);
       (this.missionBeacon.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>).material.color.setHex(0xef4444);
-      this.missionBeacon.visible = true;
+      this.missionBeacon.visible = this.gameState === 'playing';
     } else if (type === 'rings') {
       const ringGeo = new THREE.TorusGeometry(4.2, 0.36, 10, 26);
       const ringMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
@@ -811,7 +1146,7 @@ export class SpiderManEngine {
       };
       this.missionBeacon.position.set(first.x, 0, first.z);
       (this.missionBeacon.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>).material.color.setHex(0xfacc15);
-      this.missionBeacon.visible = true;
+      this.missionBeacon.visible = this.gameState === 'playing';
     } else {
       // High-altitude rooftop delivery beacon
       const targetBuilding = this.city.colliders.find((c) => c.height > 40 && Math.hypot(c.centerX, c.centerZ) > 65);
@@ -831,7 +1166,7 @@ export class SpiderManEngine {
       };
       this.missionBeacon.position.set(tx, ty, tz);
       (this.missionBeacon.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>).material.color.setHex(0x38bdf8);
-      this.missionBeacon.visible = true;
+      this.missionBeacon.visible = this.gameState === 'playing';
     }
   }
 
@@ -885,57 +1220,126 @@ export class SpiderManEngine {
     const weather = this.settings.graphics.weather;
     const overcast = weather === 'rain' || weather === 'storm' ? 0.55 : weather === 'fog' ? 0.4 : 0;
 
-    // Sky & fog color blend
-    const nightSky = new THREE.Color(0x0b1224);
-    const daySky = new THREE.Color(0x6ba8e0);
-    const sunsetSky = new THREE.Color(0xe68452);
-    const overcastSky = new THREE.Color(0x334155);
+    // Vibrant GTA 6 Golden Hour sky palette (deep cobalt zenith + luminous peach-gold horizon!)
+    const nightZenith = new THREE.Color(0x060c1d);
+    const nightHorizon = new THREE.Color(0x162442);
+    const dayZenith = new THREE.Color(0x1e60b5);
+    const dayHorizon = new THREE.Color(0x95c9f0);
+    const sunsetZenith = new THREE.Color(0x284384);
+    const sunsetHorizon = new THREE.Color(0xff9d5c);
+    const overcastCol = new THREE.Color(0x2a3648);
 
-    const skyCol = nightSky.clone().lerp(daySky, dayFactor).lerp(sunsetSky, clamp(sunsetFactor, 0, 1) * 0.72);
-    if (overcast > 0) skyCol.lerp(overcastSky, overcast);
+    const sf = clamp(sunsetFactor, 0, 1);
+    const zenithCol = nightZenith.clone().lerp(dayZenith, dayFactor).lerp(sunsetZenith, sf * 0.88);
+    const horizonCol = nightHorizon.clone().lerp(dayHorizon, dayFactor).lerp(sunsetHorizon, sf * 0.94);
+    if (overcast > 0) {
+      zenithCol.lerp(overcastCol, overcast);
+      horizonCol.lerp(overcastCol, overcast * 0.85);
+    }
 
     // Storm lightning flash
     if (weather === 'storm' && this.gameState === 'playing') {
       this.lightningTimer -= dt;
       if (this.lightningTimer <= 0) {
-        this.lightningFlash = 0.9;
+        this.lightningFlash = 0.95;
         this.lightningTimer = 5 + Math.random() * 8;
         this.audio.playThunder();
       }
     }
     this.lightningFlash = Math.max(0, this.lightningFlash - dt * 3.8);
     if (this.lightningFlash > 0) {
-      skyCol.lerp(new THREE.Color(0xe2eeff), this.lightningFlash * 0.7);
+      zenithCol.lerp(new THREE.Color(0xe2eeff), this.lightningFlash * 0.55);
+      horizonCol.lerp(new THREE.Color(0xe2eeff), this.lightningFlash * 0.72);
     }
 
-    this.scene.background = skyCol;
-    this.fog.color.copy(skyCol);
-    const baseFog = weather === 'fog' ? 0.0085 : weather === 'storm' ? 0.0046 : weather === 'rain' ? 0.0036 : 0.0021;
+    this.scene.background = horizonCol;
+    this.fog.color.copy(horizonCol);
+    const baseFog = weather === 'fog' ? 0.0082 : weather === 'storm' ? 0.0044 : weather === 'rain' ? 0.0033 : 0.0018;
     this.fog.density = damp(this.fog.density, baseFog, 2.5, dt);
 
     // Sun / moon position & intensities
     const sunAngle = ((h - 6) / 12) * Math.PI;
+    const sunOffsetX = Math.cos(sunAngle) * 140;
+    const sunOffsetY = Math.max(32, Math.abs(Math.sin(sunAngle)) * 165);
+    const sunOffsetZ = -125;
     this.sunLight.position.set(
-      this.playerPos.x + Math.cos(sunAngle) * 140,
-      Math.max(40, Math.abs(Math.sin(sunAngle)) * 165),
-      this.playerPos.z - 85
+      this.playerPos.x + sunOffsetX,
+      sunOffsetY,
+      this.playerPos.z + sunOffsetZ
     );
     this.sunLight.target.position.set(this.playerPos.x, 0, this.playerPos.z);
 
-    const sunCol = new THREE.Color(0x9fbce8).lerp(new THREE.Color(0xfff4df), dayFactor).lerp(new THREE.Color(0xff9c5b), clamp(sunsetFactor, 0, 1) * 0.8);
+    const sunCol = new THREE.Color(0x9fbce8).lerp(new THREE.Color(0xfff4df), dayFactor).lerp(new THREE.Color(0xffa45b), sf * 0.88);
     this.sunLight.color.copy(sunCol);
-    this.sunLight.intensity = (0.75 + dayFactor * 1.85) * (1 - overcast * 0.45) + this.lightningFlash * 2.2;
-    this.hemiLight.intensity = 0.52 + dayFactor * 0.55;
+    this.sunLight.intensity = (0.78 + dayFactor * 1.95) * (1 - overcast * 0.42) + this.lightningFlash * 2.4;
+    this.hemiLight.intensity = 0.58 + dayFactor * 0.52;
 
-    // Window emissive & streetlamp glow ramp up smoothly at dusk/night!
-    const nightGlow = clamp(1 - dayFactor * 1.15 + sunsetFactor * 0.25 + overcast * 0.35, 0.14, 1.35);
+    // Update custom GLSL SkyDome (GTA 6 peach-rose golden hour + night city bounce)
+    const nightFactor = clamp(1 - dayFactor * 1.15, 0, 1);
+    this.currentNightFactor = nightFactor;
+    if (this.skyDome) {
+      this.skyDome.mesh.position.set(this.playerPos.x, 0, this.playerPos.z);
+      const sunDir = _v1.set(sunOffsetX, dayFactor < 0.08 ? 48 : sunOffsetY * 0.55, sunOffsetZ).normalize();
+      const cloudDensity = weather === 'storm' ? 0.92 : weather === 'rain' ? 0.78 : weather === 'fog' ? 0.65 : 0.4;
+      const starIntensity = clamp(1 - dayFactor * 2.4 - sf * 1.3 - overcast, 0, 1);
+      const cityBounce = clamp(nightFactor * 0.85 + overcast * 0.25, 0.05, 1.0);
+      this.skyDome.update(
+        this.elapsed,
+        sunDir,
+        zenithCol,
+        horizonCol,
+        sunCol,
+        cloudDensity,
+        starIntensity,
+        this.lightningFlash,
+        sf,
+        cityBounce
+      );
+    }
+
+    // Window emissive, streetlamps, ground light pools, headlight cones & night searchlights!
+    const nightGlow = clamp(1 - dayFactor * 1.15 + sunsetFactor * 0.28 + overcast * 0.35, 0.16, 1.52);
     this.city.facadeMaterials.forEach((m) => {
-      m.emissiveIntensity = nightGlow * 0.85;
+      m.emissiveIntensity = nightGlow * 0.95;
     });
-    this.city.streetLampBulbs.color.setHex(nightGlow > 0.45 ? 0xffe09a : 0xcbd5e1);
-    this.city.carHeadlights.color.setHex(nightGlow > 0.4 ? 0xfff7cc : 0xe2e8f0);
+    this.city.streetLampBulbs.color.setHex(nightGlow > 0.4 ? 0xffe09a : 0xcbd5e1);
+    this.city.carHeadlights.color.setHex(nightGlow > 0.36 ? 0xfff8d4 : 0xe2e8f0);
+    this.city.lampPoolMat.opacity = clamp((nightGlow - 0.14) * 0.56, 0.12, 0.62);
+    this.city.headlightConeMat.opacity = clamp((nightGlow - 0.14) * 0.48, 0.1, 0.54);
 
-    // Animate rain streaks centered around player
+    // Calibrated wet asphalt darkening + mirror sheen + wet hero suit clearcoat during rain/storm
+    const surf = computeRoadSurfaceParams(weather);
+    this.currentWetness = damp(this.currentWetness, surf.wetness, 2.2, dt);
+    const roadTint = 1.0 - this.currentWetness * 0.42;
+    this.city.roadMaterials.forEach((rm) => {
+      rm.roughness = damp(rm.roughness, surf.roughness, 2.0, dt);
+      rm.metalness = damp(rm.metalness, surf.metalness, 2.0, dt);
+      rm.color.setRGB(roadTint * 0.94, roadTint * 0.97, roadTint);
+    });
+    if (this.spiderRig) {
+      const baseCoat = this.suit === 'symbiote' ? 0.95 : this.suit === 'miles' ? 0.14 : 0.08;
+      this.spiderRig.primaryMat.clearcoat = clamp(baseCoat + this.currentWetness * 0.72, 0, 1);
+      this.spiderRig.secondaryMat.clearcoat = clamp(baseCoat + this.currentWetness * 0.72, 0, 1);
+    }
+
+    // Sweeping night sky searchlights
+    this.city.searchlights.forEach((sl, idx) => {
+      sl.visible = nightGlow > 0.5;
+      if (sl.visible) {
+        sl.rotation.y = this.elapsed * (0.35 + idx * 0.08) + idx * 1.7;
+      }
+    });
+
+    // Subtle pulsing red aviation warning beacons atop skyscraper spires
+    const beaconPulse = 0.35 + 0.65 * Math.pow(Math.max(0, Math.sin(this.elapsed * 3.2)), 4);
+    this.city.beaconMat.color.setRGB(1.0 * beaconPulse, 0.14 * beaconPulse, 0.14 * beaconPulse);
+
+    // Subtle Times Square LED billboard shimmer
+    for (let i = 0; i < this.city.billboardMats.length; i++) {
+      this.city.billboardMats[i].emissiveIntensity = 0.65 + Math.sin(this.elapsed * 2.2 + i * 1.4) * 0.14;
+    }
+
+    // Animate rain streaks + asphalt splash ripple rings centered around player
     const raining = weather === 'rain' || weather === 'storm';
     this.rainLines.visible = raining;
     if (raining) {
@@ -958,12 +1362,33 @@ export class SpiderManEngine {
       }
       this.rainLines.position.set(this.playerPos.x, this.playerPos.y, this.playerPos.z);
       (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+      for (let i = 0; i < this.splashRings.length; i++) {
+        const sr = this.splashRings[i];
+        sr.phase += dt * (weather === 'storm' ? 2.4 : 1.7);
+        if (sr.phase >= 1) {
+          sr.phase = 0;
+          sr.mesh.position.set(
+            this.playerPos.x + (Math.random() - 0.5) * 28,
+            0.09,
+            this.playerPos.z + (Math.random() - 0.5) * 28
+          );
+        }
+        sr.mesh.visible = this.playerPos.y < 24;
+        const sc = 0.6 + sr.phase * 2.2;
+        sr.mesh.scale.set(sc, sc, 1);
+        (sr.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - sr.phase) * 0.42;
+      }
+    } else {
+      for (let i = 0; i < this.splashRings.length; i++) {
+        this.splashRings[i].mesh.visible = false;
+      }
     }
 
     // Subtle river shimmer
     if (this.textures.waterNormal) {
-      this.textures.waterNormal.offset.x = (this.elapsed * 0.012) % 1;
-      this.textures.waterNormal.offset.y = (this.elapsed * 0.008) % 1;
+      this.textures.waterNormal.offset.x = (this.elapsed * 0.014) % 1;
+      this.textures.waterNormal.offset.y = (this.elapsed * 0.009) % 1;
     }
   }
 
@@ -978,6 +1403,33 @@ export class SpiderManEngine {
         c.mesh.position.set(c.lanePos, 0.04, c.pos);
       } else {
         c.mesh.position.set(c.pos, 0.04, c.lanePos);
+      }
+    }
+
+    // Flash alternating red/blue NYPD Police Cruiser lightbars!
+    for (let i = 0; i < this.city.policeLights.length; i++) {
+      const pl = this.city.policeLights[i];
+      const flash = Math.sin(this.elapsed * 14 + pl.phaseOffset) > 0;
+      pl.red.color.setHex(flash ? 0xff1e1e : 0x3a0c0c);
+      pl.blue.color.setHex(flash ? 0x0c1e3a : 0x2563eb);
+    }
+
+    // Animate elevated Wind Tunnel pulsing rings (hidden on title screen for clean poster framing)
+    const showTunnels = this.gameState === 'playing';
+    for (let i = 0; i < this.city.windTunnelVisuals.length; i++) {
+      const wv = this.city.windTunnelVisuals[i];
+      wv.beam.visible = showTunnels;
+      const t = wv.tunnel;
+      for (let r = 0; r < wv.rings.length; r++) {
+        const ring = wv.rings[r];
+        ring.visible = showTunnels;
+        if (!showTunnels) continue;
+        const phase = ((ring.userData.phase as number) + this.elapsed * 0.42) % 1;
+        ring.position.set(
+          t.start.x + t.dir.x * t.length * phase,
+          t.start.y + t.dir.y * t.length * phase,
+          t.start.z + t.dir.z * t.length * phase
+        );
       }
     }
 
@@ -1012,6 +1464,62 @@ export class SpiderManEngine {
         r.mesh.rotation.y += dt * 1.4;
       }
     }
+
+    // Animate Manhattan subway steam plumes billowing upward toward sky
+    for (let i = 0; i < this.city.steamPlumes.length; i++) {
+      const sp = this.city.steamPlumes[i];
+      for (let s = 0; s < sp.sprites.length; s++) {
+        const puff = sp.sprites[s];
+        const phase = (sp.phaseOffset + s / sp.sprites.length + this.elapsed * 0.24) % 1;
+        puff.position.set(
+          sp.origin.x + Math.sin(this.elapsed * 0.9 + s + i) * (0.25 + phase * 1.15),
+          sp.origin.y + 0.4 + phase * 6.5,
+          sp.origin.z + Math.cos(this.elapsed * 0.7 + s) * (phase * 0.65)
+        );
+        const sc = 0.45 + phase * 1.35;
+        puff.scale.setScalar(sc);
+        puff.lookAt(this.camera.position);
+        const mat = puff.material as THREE.MeshBasicMaterial;
+        mat.opacity = Math.sin(phase * Math.PI) * 0.34;
+      }
+    }
+
+    // Animate circling NYPD Patrol Helicopter with spinning rotors & strobe
+    const h = this.city.helicopter;
+    h.angle += h.orbitSpeed * dt;
+    const hx = Math.cos(h.angle) * h.orbitRadius;
+    const hz = Math.sin(h.angle) * h.orbitRadius - 32;
+    h.group.position.set(hx, h.orbitHeight + Math.sin(this.elapsed * 1.1) * 1.6, hz);
+    h.group.rotation.y = -h.angle;
+    h.group.rotation.z = 0.14;
+    h.mainRotor.rotation.y += dt * 26;
+    h.tailRotor.rotation.x += dt * 34;
+    h.strobeRed.color.setHex(Math.sin(this.elapsed * 8) > 0.45 ? 0xff2222 : 0x3b0a0a);
+
+    // Animate soaring city birds with rhythmic wing flap
+    for (let i = 0; i < this.city.birds.length; i++) {
+      const b = this.city.birds[i];
+      b.angle += b.speed * dt;
+      const bx = b.orbitCenter.x + Math.cos(b.angle) * b.radius;
+      const bz = b.orbitCenter.z + Math.sin(b.angle) * b.radius;
+      b.group.position.set(bx, b.height + Math.sin(this.elapsed * 1.8 + b.flapPhase) * 1.2, bz);
+      b.group.rotation.y = -b.angle;
+      const flap = Math.sin(this.elapsed * 9.5 + b.flapPhase) * 0.55;
+      b.leftWing.rotation.y = flap;
+      b.rightWing.rotation.y = -flap;
+    }
+
+    // Animate expanding Special Ability shockwave ring
+    if (this.shockwaveTimer > 0) {
+      this.shockwaveTimer = Math.max(0, this.shockwaveTimer - dt);
+      const p = 1 - this.shockwaveTimer / 0.45;
+      this.shockwaveRing.visible = true;
+      const rad = lerp(1.0, this.shockwaveMaxRadius, p);
+      this.shockwaveRing.scale.setScalar(rad);
+      (this.shockwaveRing.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.85;
+    } else if (this.shockwaveRing) {
+      this.shockwaveRing.visible = false;
+    }
   }
 
   private updatePlayer(dt: number): void {
@@ -1025,10 +1533,27 @@ export class SpiderManEngine {
     this.hurtTimer = Math.max(0, this.hurtTimer - dt);
     this.webZipCooldown = Math.max(0, this.webZipCooldown - dt);
     this.zipLineTimer = Math.max(0, this.zipLineTimer - dt);
+    this.specialCooldown = Math.max(0, this.specialCooldown - dt);
+    this.spiderSenseSoundTimer = Math.max(0, this.spiderSenseSoundTimer - dt);
+    this.vehicleBumpCooldown = Math.max(0, this.vehicleBumpCooldown - dt);
     if (this.comboTimer > 0) {
       this.comboTimer -= dt;
       if (this.comboTimer <= 0) this.combo = 0;
     }
+
+    // Spider-Sense checks if any nearby enemy is telegraphing an attack
+    let dangerNow = false;
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].state === 'telegraph') {
+        dangerNow = true;
+        break;
+      }
+    }
+    if (dangerNow && !this.spiderSenseActive && this.spiderSenseSoundTimer <= 0) {
+      this.audio.playSpiderSense();
+      this.spiderSenseSoundTimer = 1.2;
+    }
+    this.spiderSenseActive = dangerNow;
 
     // Apply mobile touch look deltas
     if (this.mobileInput.lookDeltaX !== 0 || this.mobileInput.lookDeltaY !== 0) {
@@ -1094,7 +1619,8 @@ export class SpiderManEngine {
         this.isCeilingHanging = false;
         _v1.set(targetAnchor.point.x, targetAnchor.point.y, targetAnchor.point.z);
         this.zipTarget.copy(_v1);
-        this.zipLineTimer = 0.24;
+        this.zipAnchorNormal.set(targetAnchor.normal.x, targetAnchor.normal.y, targetAnchor.normal.z);
+        this.zipLineTimer = 0.28;
         const dir = _v1.sub(this.playerPos).normalize();
         this.playerVel.set(dir.x * 46, Math.max(dir.y * 36, 15), dir.z * 46);
         this.playerYaw = Math.atan2(-dir.x, -dir.z);
@@ -1115,28 +1641,96 @@ export class SpiderManEngine {
       }
     }
 
-    // Dodge roll with i-frames (C)
+    // Focus Heal (H)
+    const wantHeal = this.healWasPressed || this.mobileInput.healPressed;
+    this.healWasPressed = false;
+    this.mobileInput.healPressed = false;
+    if (wantHeal) {
+      const res = applyFocusHeal(this.hp, this.maxHp, this.focus, 40, 45);
+      if (res.healed) {
+        this.hp = res.hp;
+        this.focus = res.focus;
+        this.audio.playFocusHeal();
+        this.spawnParticles(this.playerPos.clone().add(new THREE.Vector3(0, 1.1, 0)), 18, 0x4ade80, 7, 1.0);
+        this.showToast('Фокус: +45 здоровья', 'success', 2.0);
+      } else if (this.focus < 40) {
+        this.showToast('Нужно 40% Фокуса для лечения', 'info', 1.8);
+      }
+    }
+
+    // Suit Special Ability Burst (G)
+    const wantSpecial = this.specialWasPressed || this.mobileInput.specialPressed;
+    this.specialWasPressed = false;
+    this.mobileInput.specialPressed = false;
+    if (wantSpecial && this.specialCooldown <= 0) {
+      this.executeSpecialAbility();
+    }
+
+    // Web Wings toggle (V or mobile button)
+    const wantGlideToggle = this.glideToggleWasPressed || this.mobileInput.glideTogglePressed;
+    this.glideToggleWasPressed = false;
+    this.mobileInput.glideTogglePressed = false;
+    if (wantGlideToggle && !this.isSwinging && !this.isWallRunning && !this.isCeilingHanging) {
+      if (this.grounded) {
+        // Launch straight up with Web Wings open!
+        this.grounded = false;
+        this.playerPos.y += 1.2;
+        this.playerVel.y = 19;
+        this.playerVel.x += camFwdX * 18;
+        this.playerVel.z += camFwdZ * 18;
+        this.isGliding = true;
+        this.audio.playWingOpen();
+      } else {
+        this.isGliding = !this.isGliding;
+        if (this.isGliding) {
+          this.audio.playWingOpen();
+          this.playerVel.y = Math.max(this.playerVel.y, 1.5);
+        }
+      }
+    }
+
+    // Holding Space mid-air while descending also opens Web Wings automatically!
+    if (!this.grounded && !this.isSwinging && !this.isWallRunning && !this.isCeilingHanging && jumpHeld && this.playerVel.y < -1.2) {
+      this.glideHoldTimer += dt;
+      if (this.glideHoldTimer > 0.22 && !this.isGliding) {
+        this.isGliding = true;
+        this.audio.playWingOpen();
+      }
+    } else {
+      this.glideHoldTimer = 0;
+    }
+
+    // Dodge roll with i-frames (C) — Perfect Dodge rewards Focus!
     const wantDodge = this.dodgeWasPressed || this.mobileInput.dodgePressed;
     this.dodgeWasPressed = false;
     this.mobileInput.dodgePressed = false;
     if (wantDodge && this.dodgeCooldown <= 0 && this.stamina >= 18) {
       this.dodgeTimer = 0.36;
       this.dodgeCooldown = 0.65;
+      this.isGliding = false;
       this.stamina = Math.max(0, this.stamina - 18);
       const dx = hasMove ? moveX : -Math.sin(this.playerYaw);
       const dz = hasMove ? moveZ : -Math.cos(this.playerYaw);
-      this.playerVel.x = dx * 26;
-      this.playerVel.z = dz * 26;
-      if (this.grounded) this.playerVel.y = 6;
+      this.playerVel.x = dx * 27;
+      this.playerVel.z = dz * 27;
+      if (this.grounded) this.playerVel.y = 6.2;
       this.playerYaw = Math.atan2(-dx, -dz);
       this.audio.playDodge();
+      if (this.spiderSenseActive) {
+        this.focus = Math.min(this.maxFocus, this.focus + 22);
+        this.combo++;
+        this.comboTimer = 4.5;
+        this.score += getScoreWithCombo(75, this.combo);
+        this.showToast('Идеальное уклонение! +Фокус', 'success', 1.8);
+      }
     }
 
-    // 3-hit Melee Combo Attack (F / Mobile Attack)
+    // 4-hit Melee Combo Attack (F / Mobile Attack)
     const wantAttack = this.attackWasPressed || this.mobileInput.attackPressed;
     this.attackWasPressed = false;
     this.mobileInput.attackPressed = false;
     if (wantAttack && this.attackCooldown <= 0) {
+      this.isGliding = false;
       this.executeMeleeAttack();
     }
 
@@ -1147,9 +1741,12 @@ export class SpiderManEngine {
       if (!this.grounded || this.playerPos.y > 0.6 || inFwd >= 0) {
         const a = this.currentAnchorCandidate;
         this.isSwinging = true;
+        this.isGliding = false;
         this.swingAnchor.set(a.point.x, a.point.y, a.point.z);
+        this.swingAnchorNormal.set(a.normal.x, a.normal.y, a.normal.z);
+        this.swingElapsed = 0;
         this.swingRopeLen = clamp(this.playerPos.distanceTo(this.swingAnchor) * 0.94, 14, 62);
-        this.swingHandSide = Math.random() > 0.5 ? 1 : -1;
+        this.swingHandSide = this.swingHandSide === 1 ? -1 : 1;
         this.swingPhase = 0;
         if (this.grounded) {
           this.playerPos.y += 1.4;
@@ -1163,10 +1760,9 @@ export class SpiderManEngine {
         }
         this.doubleJumpReady = true;
         this.audio.playWebShoot(false);
-        this.spawnParticles(this.swingAnchor, 6, 0xf8fafc, 5, 0.7);
+        this.spawnParticles(this.swingAnchor, 6, SUIT_META[this.suit].webHex, 5, 0.7);
       }
     } else if (!webHeld && this.isSwinging) {
-      // Release web smoothly with launch arc!
       this.isSwinging = false;
       const launch = computeWebReleaseBoost(
         { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
@@ -1190,29 +1786,110 @@ export class SpiderManEngine {
       this.audio.playWebShoot(true);
     }
 
-    // Apply locomotion forces
+    // Check Spider-Man 2 elevated Wind Tunnel boost while gliding or airborne
+    const activeTunnel = !this.grounded ? findActiveWindTunnel({ x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z }, this.city.windTunnels) : null;
+    this.inWindTunnel = Boolean(activeTunnel);
+    if (activeTunnel && this.isGliding) {
+      const targetSpd = 66;
+      this.playerVel.x = damp(this.playerVel.x, activeTunnel.dir.x * targetSpd, 4.5, dt);
+      this.playerVel.y = damp(this.playerVel.y, activeTunnel.dir.y * targetSpd + 2.2, 4.5, dt);
+      this.playerVel.z = damp(this.playerVel.z, activeTunnel.dir.z * targetSpd, 4.5, dt);
+    }
+
+    // Apply banking roll smoothly from lateral turn input
+    const targetBank = this.isGliding || this.isSwinging ? clamp(-inRight * 0.85, -0.85, 0.85) : 0;
+    this.bankAngle = damp(this.bankAngle, targetBank, 9, dt);
+
+    // Apply sub-stepped locomotion + solid world AABB collision resolution (zero tunneling at 66+ m/s!)
+    const prevPosX = this.playerPos.x;
+    const prevPosY = this.playerPos.y;
+    const prevPosZ = this.playerPos.z;
+    const wasGrounded = this.grounded;
+    const predictedSpeed = this.playerVel.length();
+    const subSteps = predictedSpeed > 34 ? 3 : predictedSpeed > 18 ? 2 : 1;
+    const subDt = dt / subSteps;
+
+    let col = resolveWorldCollisions(
+      {
+        pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+        vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+        radius: 0.58,
+        height: 1.85,
+      },
+      this.city.colliders,
+      CITY_HALF_EXTENT
+    );
+
     if (this.isSwinging) {
+      this.swingElapsed += dt;
       this.swingPhase += dt * 4;
-      const res = applyPendulumSwingStep(
-        { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
-        { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
-        { x: this.swingAnchor.x, y: this.swingAnchor.y, z: this.swingAnchor.z },
-        this.swingRopeLen,
-        GRAVITY,
-        { x: moveX || camFwdX * 0.7, y: 0, z: moveZ || camFwdZ * 0.7 },
-        dt,
-        sprintHeld
-      );
-      this.playerPos.set(res.pos.x, res.pos.y, res.pos.z);
-      this.playerVel.set(res.vel.x, res.vel.y, res.vel.z);
-      this.swingRopeLen = res.ropeLength;
+      for (let s = 0; s < subSteps; s++) {
+        const res = applyPendulumSwingStep(
+          { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+          { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+          { x: this.swingAnchor.x, y: this.swingAnchor.y, z: this.swingAnchor.z },
+          this.swingRopeLen,
+          GRAVITY,
+          { x: moveX || camFwdX * 0.7, y: 0, z: moveZ || camFwdZ * 0.7 },
+          subDt,
+          sprintHeld
+        );
+        this.playerPos.set(res.pos.x, res.pos.y, res.pos.z);
+        this.playerVel.set(res.vel.x, res.vel.y, res.vel.z);
+        this.swingRopeLen = res.ropeLength;
+        col = resolveWorldCollisions(
+          {
+            pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+            vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+            radius: 0.58,
+            height: 1.85,
+          },
+          this.city.colliders,
+          CITY_HALF_EXTENT
+        );
+        this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
+        this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
+      }
       if (Math.hypot(this.playerVel.x, this.playerVel.z) > 1.5) {
         const targetYaw = Math.atan2(-this.playerVel.x, -this.playerVel.z);
         this.playerYaw = dampAngle(this.playerYaw, targetYaw, 10, dt);
       }
       this.stamina = Math.min(this.maxStamina, this.stamina + 14 * dt);
+      this.focus = Math.min(this.maxFocus, this.focus + 3.5 * dt);
+    } else if (this.isGliding) {
+      if (!activeTunnel) {
+        const gv = applyWebWingsGlideStep(
+          { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+          { x: camFwdX, y: 0, z: camFwdZ },
+          inRight,
+          inFwd,
+          sprintHeld,
+          dt
+        );
+        this.playerVel.set(gv.x, gv.y, gv.z);
+      }
+      for (let s = 0; s < subSteps; s++) {
+        this.playerPos.addScaledVector(this.playerVel, subDt);
+        col = resolveWorldCollisions(
+          {
+            pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+            vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+            radius: 0.58,
+            height: 1.85,
+          },
+          this.city.colliders,
+          CITY_HALF_EXTENT
+        );
+        this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
+        this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
+      }
+      if (Math.hypot(this.playerVel.x, this.playerVel.z) > 1.5) {
+        const targetYaw = Math.atan2(-this.playerVel.x, -this.playerVel.z);
+        this.playerYaw = dampAngle(this.playerYaw, targetYaw, 9, dt);
+      }
+      this.focus = Math.min(this.maxFocus, this.focus + 4.0 * dt);
+      this.lastAirSpeed = Math.abs(this.playerVel.y);
     } else if (this.isCeilingHanging) {
-      // Upside-down crawling under skybridges
       this.playerVel.y = 0;
       const crawlSpeed = sprintHeld ? 11 : 6.5;
       this.playerVel.x = damp(this.playerVel.x, moveX * crawlSpeed, 12, dt);
@@ -1224,8 +1901,19 @@ export class SpiderManEngine {
         this.isCeilingHanging = false;
         this.playerVel.y = -4;
       }
+      col = resolveWorldCollisions(
+        {
+          pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+          vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+          radius: 0.58,
+          height: 1.85,
+        },
+        this.city.colliders,
+        CITY_HALF_EXTENT
+      );
+      this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
+      this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
     } else if (this.isWallRunning) {
-      // Vertical skyscraper wall sprint!
       const climbSpeed = sprintHeld ? 24 : 15;
       if (hasMove && inFwd > 0.05) {
         this.playerVel.y = climbSpeed;
@@ -1236,8 +1924,21 @@ export class SpiderManEngine {
       } else {
         this.playerVel.y = 0;
       }
-      this.playerPos.addScaledVector(this.playerVel, dt);
-      // Face wall
+      for (let s = 0; s < subSteps; s++) {
+        this.playerPos.addScaledVector(this.playerVel, subDt);
+        col = resolveWorldCollisions(
+          {
+            pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+            vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+            radius: 0.58,
+            height: 1.85,
+          },
+          this.city.colliders,
+          CITY_HALF_EXTENT
+        );
+        this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
+        this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
+      }
       if (this.wallNormal.lengthSq() > 0.5) {
         this.playerYaw = Math.atan2(this.wallNormal.x, this.wallNormal.z);
       }
@@ -1251,32 +1952,25 @@ export class SpiderManEngine {
         this.audio.playJump(true);
       }
     } else {
-      // Normal ground run / sprint & airborne control
       const targetSpeed = sprintHeld && this.stamina > 2 ? 20.5 : 11.5;
       if (sprintHeld && hasMove && this.grounded) {
         this.stamina = Math.max(0, this.stamina - 10 * dt);
       } else {
         this.stamina = Math.min(this.maxStamina, this.stamina + 20 * dt);
       }
-
       const accel = this.grounded ? 14 : 4.2;
       if (this.dodgeTimer <= 0) {
         this.playerVel.x = damp(this.playerVel.x, moveX * targetSpeed, accel, dt);
         this.playerVel.z = damp(this.playerVel.z, moveZ * targetSpeed, accel, dt);
       }
-
       if (hasMove && this.dodgeTimer <= 0) {
         const targetYaw = Math.atan2(-moveX, -moveZ);
         this.playerYaw = dampAngle(this.playerYaw, targetYaw, 14, dt);
       }
-
-      // Apply gravity
       if (!this.grounded) {
         this.playerVel.y -= GRAVITY * dt;
         this.lastAirSpeed = Math.abs(this.playerVel.y);
       }
-
-      // Jump / Double Jump with coyote time & buffering
       if (this.jumpBufferTimer > 0) {
         if (this.grounded || this.coyoteTimer > 0) {
           this.jumpBufferTimer = 0;
@@ -1294,26 +1988,76 @@ export class SpiderManEngine {
           this.spawnParticles(this.playerPos, 6, 0xe2e8f0, 4, 0.65);
         }
       }
-
-      this.playerPos.addScaledVector(this.playerVel, dt);
+      for (let s = 0; s < subSteps; s++) {
+        this.playerPos.addScaledVector(this.playerVel, subDt);
+        col = resolveWorldCollisions(
+          {
+            pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+            vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+            radius: 0.58,
+            height: 1.85,
+          },
+          this.city.colliders,
+          CITY_HALF_EXTENT
+        );
+        this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
+        this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
+      }
     }
 
-    // Resolve world AABB collisions (ground, rooftops, walls, skybridges)
-    const wasGrounded = this.grounded;
-    const col = resolveWorldCollisions(
-      {
-        pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
-        vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
-        radius: 0.58,
-        height: 1.85,
-      },
-      this.city.colliders,
-      CITY_HALF_EXTENT
-    );
+    // Solid moving vehicle collisions & riding on top of car roofs!
+    let groundedAny = col.grounded;
+    if (this.playerPos.y < 3.6) {
+      const nearbyVehicles: VehicleColliderBox[] = [];
+      for (let i = 0; i < this.city.traffic.length; i++) {
+        const c = this.city.traffic[i];
+        const cx = c.axis === 'z' ? c.lanePos : c.pos;
+        const cz = c.axis === 'z' ? c.pos : c.lanePos;
+        if (Math.abs(cx - this.playerPos.x) > 10 || Math.abs(cz - this.playerPos.z) > 10) continue;
+        nearbyVehicles.push({
+          x: cx,
+          z: cz,
+          axis: c.axis,
+          length: c.length,
+          width: c.width,
+          height: c.height,
+          vx: c.axis === 'x' ? c.dir * c.speed : 0,
+          vz: c.axis === 'z' ? c.dir * c.speed : 0,
+        });
+      }
+      if (nearbyVehicles.length > 0) {
+        const vCol = resolveVehicleCollisions(
+          {
+            pos: { x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z },
+            vel: { x: this.playerVel.x, y: this.playerVel.y, z: this.playerVel.z },
+            radius: 0.58,
+            height: 1.85,
+          },
+          nearbyVehicles
+        );
+        this.playerPos.set(vCol.pos.x, vCol.pos.y, vCol.pos.z);
+        this.playerVel.set(vCol.vel.x, vCol.vel.y, vCol.vel.z);
+        if (vCol.onVehicle) {
+          groundedAny = true;
+          this.playerPos.x += vCol.carryVel.x * dt;
+          this.playerPos.z += vCol.carryVel.z * dt;
+        }
+        if (vCol.hitSide && this.vehicleBumpCooldown <= 0) {
+          this.vehicleBumpCooldown = 0.25;
+          this.trauma = Math.min(1, this.trauma + 0.14);
+          this.spawnParticles(this.playerPos.clone().add(new THREE.Vector3(0, 0.9, 0)), 6, 0xfef08a, 5, 0.35);
+          this.audio.playLand(0.45);
+        }
+      }
+    }
 
-    this.playerPos.set(col.pos.x, col.pos.y, col.pos.z);
-    this.playerVel.set(col.vel.x, col.vel.y, col.vel.z);
-    this.grounded = col.grounded;
+    // Safety NaN/bounds guard preserving continuity if extreme impulse occurs
+    if (!Number.isFinite(this.playerPos.x) || !Number.isFinite(this.playerPos.y) || !Number.isFinite(this.playerPos.z)) {
+      this.playerPos.set(prevPosX, prevPosY, prevPosZ);
+      this.playerVel.set(0, 0, 0);
+    }
+
+    this.grounded = groundedAny;
 
     if (this.grounded) {
       if (!wasGrounded) {
@@ -1331,6 +2075,7 @@ export class SpiderManEngine {
       this.coyoteTimer = 0.12;
       this.doubleJumpReady = true;
       this.isSwinging = false;
+      this.isGliding = false;
       this.isWallRunning = false;
       this.isCeilingHanging = false;
     }
@@ -1341,10 +2086,10 @@ export class SpiderManEngine {
       const intoWall = moveX * -col.wallNormal.x + moveZ * -col.wallNormal.z;
       if (intoWall > 0.25 || this.isWallRunning) {
         this.isWallRunning = true;
+        this.isGliding = false;
         this.doubleJumpReady = true;
       }
     } else if (!col.wallNormal && this.isWallRunning) {
-      // Vault cleanly onto the rooftop edge!
       this.isWallRunning = false;
       this.playerVel.y = Math.max(this.playerVel.y, 11);
       this.playerVel.x += -this.wallNormal.x * 10;
@@ -1355,6 +2100,7 @@ export class SpiderManEngine {
     if (col.ceilingNormal && !this.grounded) {
       this.isCeilingHanging = true;
       this.isSwinging = false;
+      this.isGliding = false;
       this.isWallRunning = false;
     } else if (!col.ceilingNormal && this.isCeilingHanging) {
       this.isCeilingHanging = false;
@@ -1366,11 +2112,10 @@ export class SpiderManEngine {
     // Sync character mesh transform
     this.spiderRig.root.position.copy(this.playerPos);
     this.spiderRig.root.rotation.y = this.playerYaw;
-    // Keep contact shadow flush on ground directly beneath player
     this.spiderRig.shadow.position.y = Math.max(0.03, -this.playerPos.y + 0.04);
     const shadowScale = clamp(1 - this.playerPos.y / 38, 0.25, 1);
     this.spiderRig.shadow.scale.setScalar(shadowScale);
-    (this.spiderRig.shadow.material as THREE.MeshBasicMaterial).opacity = shadowScale * 0.48;
+    (this.spiderRig.shadow.material as THREE.MeshBasicMaterial).opacity = shadowScale * 0.52;
 
     const horizSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
     animateSpiderMan(this.spiderRig, {
@@ -1378,9 +2123,11 @@ export class SpiderManEngine {
       speed: horizSpeed,
       grounded: this.grounded,
       isSwinging: this.isSwinging,
+      isGliding: this.isGliding,
       isWallRunning: this.isWallRunning,
       isCeilingHanging: this.isCeilingHanging,
       isSprinting: sprintHeld && horizSpeed > 12,
+      spiderSenseActive: this.spiderSenseActive,
       attackTimer: this.attackTimer,
       attackCombo: this.attackStep,
       dodgeTimer: this.dodgeTimer,
@@ -1388,31 +2135,90 @@ export class SpiderManEngine {
       swingPhase: this.swingPhase,
       handSide: this.swingHandSide,
       squashY: this.squashY,
+      bankAngle: this.bankAngle,
     });
 
-    // Update web line visual between Spider-Man's active hand and anchor
+    // Update high-speed aerodynamic wind speedlines
+    const totalSpeed = this.playerVel.length();
+    const showLines = totalSpeed > 22 || this.inWindTunnel;
+    this.speedLines.visible = showLines;
+    if (showLines) {
+      this.speedLines.position.copy(this.camera.position);
+      this.speedLines.quaternion.copy(this.camera.quaternion);
+      (this.speedLines.material as THREE.LineBasicMaterial).opacity = clamp((totalSpeed - 20) / 38, 0.14, 0.58);
+      const arr = this.speedLinePositions;
+      for (let i = 0; i < arr.length; i += 6) {
+        arr[i + 2] += (totalSpeed * 1.45) * dt;
+        arr[i + 5] = arr[i + 2] + (this.inWindTunnel ? 7.5 : 4.8);
+        if (arr[i + 2] > 10) {
+          arr[i + 2] = -26 - Math.random() * 8;
+          arr[i + 5] = arr[i + 2] + 4.8;
+        }
+      }
+      (this.speedLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    // Update dynamic curved braided 3D silk web rope, splat rosette, dual-hand zip & facade anchor marker!
     this.spiderRig.root.updateMatrixWorld(true);
     if (this.isSwinging) {
       const handObj = this.swingHandSide === 1 ? this.spiderRig.rightHandAnchor : this.spiderRig.leftHandAnchor;
       handObj.getWorldPosition(_v1);
       const dist = _v1.distanceTo(this.swingAnchor);
+      const taut = clamp(dist / Math.max(1, this.swingRopeLen), 0, 1);
       this.webLineMesh.visible = true;
-      this.webLineMesh.position.copy(_v1);
-      this.webLineMesh.lookAt(this.swingAnchor);
-      this.webLineMesh.scale.set(1, 1, dist);
+      this.webBraidLine.visible = true;
+      updateDynamicRopeMesh(this.webLineMesh, _v1, this.swingAnchor, this.swingElapsed, taut, 0.044, 0.032, this.webBraidPositions);
+      (this.webBraidLine.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+      this.webSplatMesh.visible = true;
+      this.webSplatMesh.position.copy(this.swingAnchor).addScaledVector(this.swingAnchorNormal, 0.08);
+      _v2.copy(this.webSplatMesh.position).add(this.swingAnchorNormal);
+      this.webSplatMesh.lookAt(_v2);
     } else {
       this.webLineMesh.visible = false;
+      this.webBraidLine.visible = false;
+      if (this.zipLineTimer <= 0) this.webSplatMesh.visible = false;
     }
 
     if (this.zipLineTimer > 0) {
+      const zipAge = 0.28 - this.zipLineTimer;
       this.spiderRig.rightHandAnchor.getWorldPosition(_v1);
-      const dist = _v1.distanceTo(this.zipTarget);
+      this.spiderRig.leftHandAnchor.getWorldPosition(_v2);
       this.zipLineMesh.visible = true;
-      this.zipLineMesh.position.copy(_v1);
-      this.zipLineMesh.lookAt(this.zipTarget);
-      this.zipLineMesh.scale.set(1, 1, Math.max(0.2, dist));
+      this.zipLeftMesh.visible = true;
+      updateDynamicRopeMesh(this.zipLineMesh, _v1, this.zipTarget, zipAge, 0.96, 0.038, 0.026);
+      updateDynamicRopeMesh(this.zipLeftMesh, _v2, this.zipTarget, zipAge + 0.02, 0.96, 0.038, 0.026);
+
+      if (!this.isSwinging) {
+        this.webSplatMesh.visible = true;
+        this.webSplatMesh.position.copy(this.zipTarget).addScaledVector(this.zipAnchorNormal, 0.08);
+        _v3.copy(this.webSplatMesh.position).add(this.zipAnchorNormal);
+        this.webSplatMesh.lookAt(_v3);
+      }
     } else {
       this.zipLineMesh.visible = false;
+      this.zipLeftMesh.visible = false;
+    }
+
+    // Diegetic 3D anchor reticle ring pinned flat on the target skyscraper facade
+    if (this.gameState === 'playing' && !this.isSwinging && this.currentAnchorCandidate && this.settings.controls.autoWebAnchor) {
+      const cand = this.currentAnchorCandidate;
+      this.webAnchorMarker.visible = true;
+      this.webAnchorMarker.position.set(
+        cand.point.x + cand.normal.x * 0.14,
+        cand.point.y,
+        cand.point.z + cand.normal.z * 0.14
+      );
+      _v3.set(
+        this.webAnchorMarker.position.x + cand.normal.x,
+        this.webAnchorMarker.position.y,
+        this.webAnchorMarker.position.z + cand.normal.z
+      );
+      this.webAnchorMarker.lookAt(_v3);
+      const pulse = 1.0 + Math.sin(this.elapsed * 7) * 0.12;
+      this.webAnchorMarker.scale.setScalar(pulse);
+    } else {
+      this.webAnchorMarker.visible = false;
     }
 
     // Collect Spider-Tokens
@@ -1435,15 +2241,56 @@ export class SpiderManEngine {
     this.audio.updateAmbience(this.playerVel.length(), this.settings.graphics.weather, true);
   }
 
+  private executeSpecialAbility(): void {
+    const stats = getSpecialAbilityStats(this.suit);
+    const meta = SUIT_META[this.suit];
+    this.specialCooldown = stats.cooldown;
+    this.specialMaxCooldown = stats.cooldown;
+    this.shockwaveTimer = 0.45;
+    this.shockwaveMaxRadius = stats.radius;
+    this.shockwaveRing.position.set(this.playerPos.x, this.playerPos.y + 0.85, this.playerPos.z);
+    (this.shockwaveRing.material as THREE.MeshBasicMaterial).color.setHex(stats.colorHex);
+    this.shockwaveRing.visible = true;
+
+    this.audio.playSpecialAbility(this.suit);
+    this.trauma = Math.min(1, this.trauma + 0.58);
+    this.hitstopTimer = 0.05;
+    this.spawnParticles(this.playerPos.clone().add(new THREE.Vector3(0, 1.0, 0)), 26, stats.colorHex, 18, 0.58);
+    this.showToast(`${meta.abilityName}!`, 'info', 2.0);
+
+    for (const e of this.enemies) {
+      if (e.state === 'ko') continue;
+      const d = this.playerPos.distanceTo(e.pos);
+      if (d <= stats.radius) {
+        e.hp -= stats.damage;
+        e.hitFlash = 0.25;
+        this.combo += 2;
+        this.comboTimer = 4.8;
+        this.focus = Math.min(this.maxFocus, this.focus + 8);
+        const push = _v2.copy(e.pos).sub(this.playerPos).setY(0).normalize();
+        e.vel.addScaledVector(push, this.suit === 'symbiote' ? 22 : 16);
+        e.vel.y = this.suit === 'symbiote' ? 14 : 9;
+        e.stateTimer = 0.6;
+        this.score += getScoreWithCombo(90, this.combo);
+        if (e.hp <= 0) {
+          e.state = 'ko';
+          e.stateTimer = 0.7;
+          e.hp = 0;
+          e.hasToken = false;
+          this.score += getScoreWithCombo(150, this.combo);
+        }
+      }
+    }
+  }
+
   private executeMeleeAttack(): void {
     this.attackTimer = 0.28;
-    this.attackCooldown = 0.26;
-    this.attackStep = this.attackStep === 3 ? 1 : ((this.attackStep + 1) as 1 | 2 | 3);
+    this.attackCooldown = 0.25;
+    this.attackStep = this.attackStep === 4 ? 1 : ((this.attackStep + 1) as 1 | 2 | 3 | 4);
 
-    // Subtle forward lunge toward nearest enemy within 7m
     let hitAny = false;
     let targetEnemy: EnemyEntity | null = null;
-    let bestDist = 8.5;
+    let bestDist = 9.0;
     for (const e of this.enemies) {
       if (e.state === 'ko') continue;
       const d = this.playerPos.distanceTo(e.pos);
@@ -1459,15 +2306,14 @@ export class SpiderManEngine {
       if (_v1.lengthSq() > 0.01) {
         _v1.normalize();
         this.playerYaw = Math.atan2(-_v1.x, -_v1.z);
-        // Quick web-lunge step if enemy is slightly out of reach
         if (bestDist > 2.6) {
-          this.playerPos.addScaledVector(_v1, Math.min(bestDist - 2.0, 2.8));
+          this.playerPos.addScaledVector(_v1, Math.min(bestDist - 2.0, 3.1));
         }
       }
     }
 
-    // Deal damage to enemies in melee arc
-    const reach = this.attackStep === 3 ? 5.2 : 4.2;
+    const isFinisher = this.attackStep === 4;
+    const reach = isFinisher ? 6.0 : this.attackStep === 3 ? 5.2 : 4.2;
     for (const e of this.enemies) {
       if (e.state === 'ko') continue;
       const d = this.playerPos.distanceTo(e.pos);
@@ -1475,19 +2321,21 @@ export class SpiderManEngine {
         hitAny = true;
         const dmg = calculateComboDamage(this.attackStep, this.combo, !this.grounded);
         e.hp -= dmg;
-        e.hitFlash = 0.14;
+        e.hitFlash = 0.16;
         this.combo++;
-        this.comboTimer = 4.2;
-        this.score += getScoreWithCombo(this.attackStep === 3 ? 35 : 20, this.combo);
+        this.comboTimer = 4.5;
+        this.focus = Math.min(this.maxFocus, this.focus + (isFinisher ? 12 : 6));
+        this.score += getScoreWithCombo(isFinisher ? 50 : this.attackStep === 3 ? 35 : 20, this.combo);
 
         const push = _v2.copy(e.pos).sub(this.playerPos).setY(0).normalize();
-        e.vel.addScaledVector(push, this.attackStep === 3 ? 16 : 8);
-        e.vel.y = this.attackStep === 3 ? 6 : 2;
+        e.vel.addScaledVector(push, isFinisher ? 20 : this.attackStep === 3 ? 16 : 8);
+        e.vel.y = isFinisher ? 9 : this.attackStep === 3 ? 6 : 2;
         e.stateTimer = 0.35;
 
-        this.spawnParticles(e.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), this.attackStep === 3 ? 16 : 9, 0xfef08a, 9, 0.9);
-        this.hitstopTimer = this.attackStep === 3 ? 0.055 : 0.025;
-        this.trauma = Math.min(1, this.trauma + (this.attackStep === 3 ? 0.36 : 0.18));
+        const fxCol = this.suit === 'miles' ? 0x38bdf8 : this.suit === 'symbiote' ? 0xa855f7 : 0xfef08a;
+        this.spawnParticles(e.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), isFinisher ? 18 : 10, fxCol, 10, 0.95);
+        this.hitstopTimer = isFinisher ? 0.065 : this.attackStep === 3 ? 0.05 : 0.025;
+        this.trauma = Math.min(1, this.trauma + (isFinisher ? 0.42 : this.attackStep === 3 ? 0.34 : 0.18));
 
         if (e.hp <= 0) {
           e.state = 'ko';
@@ -1499,7 +2347,7 @@ export class SpiderManEngine {
       }
     }
 
-    this.audio.playPunch(this.attackStep === 3 && hitAny);
+    this.audio.playPunch((this.attackStep >= 3) && hitAny);
   }
 
   private applyPlayerDamage(amount: number): void {
@@ -1745,18 +2593,18 @@ export class SpiderManEngine {
 
   private updateCamera(dt: number): void {
     if (this.gameState === 'title') {
-      // Heroic framing: Spider-Man stands crisp on the right third while NYC skyline towers ahead!
-      this.titleOrbitAngle += dt * 0.12;
-      const sway = Math.sin(this.titleOrbitAngle) * 1.4;
-      this.camera.position.set(this.playerPos.x - 1.9 + sway * 0.5, this.playerPos.y + 2.35, this.playerPos.z + 5.6);
-      this.camera.lookAt(this.playerPos.x + 1.15, this.playerPos.y + 2.0, this.playerPos.z - 12);
+      // Iconic cinematic GTA 6 / Spider-Man 2 title framing: sculpted hero crisp on right third, glowing golden sunset boulevard ahead
+      this.titleOrbitAngle += dt * 0.14;
+      const sway = Math.sin(this.titleOrbitAngle) * 0.9;
+      this.camera.position.set(this.playerPos.x - 1.5 + sway * 0.35, this.playerPos.y + 1.85, this.playerPos.z + 4.3);
+      this.camera.lookAt(this.playerPos.x + 0.95, this.playerPos.y + 2.35, this.playerPos.z - 18);
       return;
     }
 
     // Dynamic chase camera behind Spider-Man
     const speed = this.playerVel.length();
-    const targetDist = this.isSwinging ? 11.2 : clamp(7.8 + speed * 0.08, 7.6, 11.8);
-    const targetHeight = this.isSwinging ? 2.4 : 2.85;
+    const targetDist = this.isGliding ? 10.6 : this.isSwinging ? 11.4 : clamp(7.8 + speed * 0.08, 7.6, 12.2);
+    const targetHeight = this.isGliding ? 2.1 : this.isSwinging ? 2.4 : 2.85;
 
     const desiredOffsetX = Math.sin(this.camYaw) * Math.cos(this.camPitch) * targetDist;
     const desiredOffsetY = Math.sin(this.camPitch) * targetDist + targetHeight;
@@ -1768,7 +2616,6 @@ export class SpiderManEngine {
       this.playerPos.z + desiredOffsetZ
     );
 
-    // Pull camera inside bounds if clipped into a building wall
     const anchor = _v2.set(this.playerPos.x, this.playerPos.y + 1.6, this.playerPos.z);
     for (let i = 0; i < this.city.colliders.length; i++) {
       const b = this.city.colliders[i];
@@ -1800,7 +2647,6 @@ export class SpiderManEngine {
 
     this.camera.position.copy(this.camPos);
 
-    // Decaying trauma*trauma camera shake
     this.trauma = Math.max(0, this.trauma - dt * 1.8);
     if (this.trauma > 0.01) {
       const shake = this.trauma * this.trauma;
@@ -1810,8 +2656,8 @@ export class SpiderManEngine {
 
     this.camera.lookAt(this.camLook);
 
-    // Dynamic FOV widening during high-speed web swinging!
-    const targetFov = clamp(62 + (speed - 12) * 0.45, 62, 82);
+    // Dynamic FOV widening during high-speed Web Wings gliding & Wind Tunnels!
+    const targetFov = clamp(62 + (speed - 12) * 0.48 + (this.inWindTunnel ? 8 : 0), 62, 92);
     if (Math.abs(targetFov - this.currentFov) > 0.1) {
       this.currentFov = damp(this.currentFov, targetFov, 7, dt);
       this.camera.fov = this.currentFov;
@@ -1873,6 +2719,16 @@ export class SpiderManEngine {
       ctx.fillRect(bx, bz, bw, bd);
     }
 
+    // Elevated Wind Tunnels (glowing cyan flight corridors)
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 3;
+    for (const wt of this.city.windTunnels) {
+      ctx.beginPath();
+      ctx.moveTo(r + (wt.start.x - px) * scale, r + (wt.start.z - pz) * scale);
+      ctx.lineTo(r + (wt.end.x - px) * scale, r + (wt.end.z - pz) * scale);
+      ctx.stroke();
+    }
+
     // Collectibles (gold dots)
     ctx.fillStyle = '#facc15';
     for (const tok of this.city.collectibles) {
@@ -1882,6 +2738,21 @@ export class SpiderManEngine {
       if (Math.hypot(tx - r, tz - r) > r - 6) continue;
       ctx.beginPath();
       ctx.arc(tx, tz, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Flashing NYPD Police Cruisers
+    const policeFlash = Math.sin(this.elapsed * 12) > 0;
+    ctx.fillStyle = policeFlash ? '#ef4444' : '#3b82f6';
+    for (const c of this.city.traffic) {
+      if (!c.isPolice) continue;
+      const cx = c.axis === 'z' ? c.lanePos : c.pos;
+      const cz = c.axis === 'z' ? c.pos : c.lanePos;
+      const mx = r + (cx - px) * scale;
+      const mz = r + (cz - pz) * scale;
+      if (Math.hypot(mx - r, mz - r) > r - 6) continue;
+      ctx.beginPath();
+      ctx.arc(mx, mz, 2.2, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -1958,6 +2829,8 @@ export class SpiderManEngine {
       maxHp: this.maxHp,
       stamina: Math.round(this.stamina),
       maxStamina: this.maxStamina,
+      focus: Math.round(this.focus),
+      maxFocus: this.maxFocus,
       speedKmh: Math.round(this.playerVel.length() * 3.6),
       altitudeM: Math.max(0, Math.round(this.playerPos.y)),
       score: Math.round(this.score),
@@ -1969,8 +2842,12 @@ export class SpiderManEngine {
       collectiblesFound: this.progress.collectiblesFound.length,
       collectiblesTotal: this.city.collectibles.length,
       isSwinging: this.isSwinging,
+      isGliding: this.isGliding,
       isWallRunning: this.isWallRunning,
       isCeilingHanging: this.isCeilingHanging,
+      inWindTunnel: this.inWindTunnel,
+      spiderSenseActive: this.spiderSenseActive,
+      suit: this.suit,
       hasWebAnchor: hasAnchor,
       anchorScreenX,
       anchorScreenY,
@@ -1980,8 +2857,11 @@ export class SpiderManEngine {
       toastKind: this.toastKind,
       timeLabel: formatTimeClock(this.cycleHour),
       weather: this.settings.graphics.weather,
+      colorGrade: this.settings.graphics.colorGrade || 'cinema',
       dodgeCooldown: this.dodgeCooldown,
       webZipCooldown: this.webZipCooldown,
+      specialCooldown: this.specialCooldown,
+      specialMaxCooldown: this.specialMaxCooldown,
       districtName: getDistrictName(this.playerPos.x, this.playerPos.z),
     });
   }
@@ -2045,9 +2925,11 @@ export class SpiderManEngine {
           speed: 0,
           grounded: true,
           isSwinging: false,
+          isGliding: false,
           isWallRunning: false,
           isCeilingHanging: false,
           isSprinting: false,
+          spiderSenseActive: false,
           attackTimer: 0,
           attackCombo: 1,
           dodgeTimer: 0,
@@ -2059,7 +2941,20 @@ export class SpiderManEngine {
       }
 
       this.updateCamera(dt);
-      this.renderer.render(this.scene, this.camera);
+      if (this.postFx) {
+        const speedNorm = clamp((this.playerVel.length() - 18) / 40, 0, 1);
+        this.postFx.update(
+          this.elapsed,
+          this.settings.graphics.colorGrade || 'cinema',
+          this.gameState === 'playing' ? speedNorm : 0,
+          this.currentNightFactor,
+          this.lightningFlash,
+          this.currentWetness
+        );
+        this.postFx.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
 
       // Throttled HUD & minimap updates (~10Hz — zero React reconciliation overhead!)
       if (this.gameState === 'playing' && now - this.lastHudEmit > 95) {
@@ -2103,6 +2998,21 @@ export class SpiderManEngine {
       dom.remove();
     }
 
+    this.webLineMesh?.geometry?.dispose();
+    (this.webLineMesh?.material as THREE.Material | undefined)?.dispose();
+    this.webBraidLine?.geometry?.dispose();
+    (this.webBraidLine?.material as THREE.Material | undefined)?.dispose();
+    this.webSplatMesh?.geometry?.dispose();
+    (this.webSplatMesh?.material as THREE.Material | undefined)?.dispose();
+    this.webAnchorMarker?.geometry?.dispose();
+    (this.webAnchorMarker?.material as THREE.Material | undefined)?.dispose();
+    this.zipLineMesh?.geometry?.dispose();
+    (this.zipLineMesh?.material as THREE.Material | undefined)?.dispose();
+    this.zipLeftMesh?.geometry?.dispose();
+    (this.zipLeftMesh?.material as THREE.Material | undefined)?.dispose();
+
+    this.postFx?.dispose();
+    this.skyDome?.dispose();
     this.city?.dispose();
     this.textures?.dispose();
     this.audio.dispose();

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
-import type { GameSettings, GraphicsQuality, TimeOfDayMode, TouchControlsMode, WeatherMode } from '../game/types';
+import type { ColorGradeMode, GameSettings, GraphicsQuality, TimeOfDayMode, TouchControlsMode, WeatherMode } from '../game/types';
 
 interface SettingsModalProps {
   initialTab: 'graphics' | 'controls';
@@ -153,6 +153,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              <div>
+                <div className="text-xs font-semibold text-slate-300 mb-2">Цветокоррекция (фильтр камеры)</div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['cinema', 'Кино'],
+                      ['neon', 'Неон'],
+                      ['natural', 'Натуральный'],
+                    ] as Array<[ColorGradeMode, string]>
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setGraphics('colorGrade', val)}
+                      className={segBtn((settings.graphics.colorGrade || 'cinema') === val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between pt-2 border-t border-white/10">
                 <label htmlFor="opt-shadows" className="text-sm text-slate-200">
                   Реалистичные тени
@@ -257,20 +279,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="font-mono-num text-slate-100">E или ЛКМ</span>
                 </div>
                 <div className="flex justify-between">
+                  <span>Паутинные крылья (планирование)</span>
+                  <span className="font-mono-num text-slate-100">V или удерж. Space</span>
+                </div>
+                <div className="flex justify-between">
                   <span>Рывок на паутине</span>
                   <span className="font-mono-num text-slate-100">Q или ПКМ</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Прыжок / Двойной прыжок</span>
-                  <span className="font-mono-num text-slate-100">Space</span>
+                  <span>Суперспособность костюма</span>
+                  <span className="font-mono-num text-slate-100">G</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Ускорение</span>
-                  <span className="font-mono-num text-slate-100">Shift</span>
+                  <span>Лечение за Фокус</span>
+                  <span className="font-mono-num text-slate-100">H</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Комбо-атака / Уворот</span>
+                  <span>Комбо (4 удара) / Уворот</span>
                   <span className="font-mono-num text-slate-100">F / C</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Смена костюма</span>
+                  <span className="font-mono-num text-slate-100">1 / 2 / 3</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Время суток / Погода / Фильтр</span>
+                  <span className="font-mono-num text-slate-100">T / Y / J</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Пауза / Звук</span>

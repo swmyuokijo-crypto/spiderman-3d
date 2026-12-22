@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ArrowUp, FastForward, Shield, Swords, Zap } from 'lucide-react';
+import { ArrowUp, FastForward, Feather, Heart, Shield, Sparkles, Swords, Zap } from 'lucide-react';
 import type { MobileInputState } from '../game/engine';
 
 interface MobileControlsProps {
@@ -10,7 +10,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({ inputRef }) => {
   const [knobPos, setKnobPos] = useState({ x: 0, y: 0 });
   const joyOrigin = useRef<{ x: number; y: number; id: number } | null>(null);
   const camTouch = useRef<{ x: number; y: number; id: number } | null>(null);
-  const MAX_RADIUS = 44;
+  const MAX_RADIUS = 42;
 
   const handleJoyDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
@@ -50,7 +50,6 @@ export const MobileControls: React.FC<MobileControlsProps> = ({ inputRef }) => {
     inputRef.moveY = 0;
   };
 
-  // Free touch camera look drag surface behind right controls
   const handleCamDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (camTouch.current) return;
     camTouch.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
@@ -82,7 +81,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({ inputRef }) => {
     },
   });
 
-  const tapBind = (key: 'webZipPressed' | 'attackPressed' | 'dodgePressed') => ({
+  const tapBind = (key: 'webZipPressed' | 'attackPressed' | 'dodgePressed' | 'glideTogglePressed' | 'specialPressed' | 'healPressed') => ({
     onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.stopPropagation();
       inputRef[key] = true;
@@ -91,7 +90,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({ inputRef }) => {
 
   return (
     <div className="fixed inset-0 z-25 pointer-events-none">
-      {/* Transparent touch-look drag pad on right half of viewport */}
+      {/* Transparent touch-look drag pad on right half */}
       <div
         className="absolute right-0 top-16 bottom-0 w-1/2 pointer-events-auto"
         onPointerDown={handleCamDown}
@@ -102,87 +101,120 @@ export const MobileControls: React.FC<MobileControlsProps> = ({ inputRef }) => {
 
       {/* Left Virtual Joystick */}
       <div
-        className="absolute bottom-7 left-7 w-28 h-28 rounded-full border-2 border-white/25 flex items-center justify-center pointer-events-auto touch-none"
-        style={{ backgroundColor: 'rgba(15, 23, 42, 0.55)' }}
+        className="absolute bottom-6 left-5 w-26 h-26 rounded-full border-2 border-white/25 flex items-center justify-center pointer-events-auto touch-none"
+        style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)' }}
         onPointerDown={handleJoyDown}
         onPointerMove={handleJoyMove}
         onPointerUp={handleJoyUp}
         onPointerCancel={handleJoyUp}
       >
         <div
-          className="w-12 h-12 rounded-full border-2 border-red-400 shadow-md"
+          className="w-11 h-11 rounded-full border-2 border-red-400 shadow-md"
           style={{
-            backgroundColor: 'rgba(220, 38, 38, 0.72)',
+            backgroundColor: 'rgba(220, 38, 38, 0.78)',
             transform: `translate(${knobPos.x}px, ${knobPos.y}px)`,
           }}
         />
       </div>
 
-      {/* Right Action Cluster (Web, Jump, Sprint, Attack, Zip, Dodge) */}
-      <div className="absolute bottom-6 right-5 grid grid-cols-3 gap-2.5 pointer-events-auto">
+      {/* Right Action Cluster (Spider-Man 2 actions: Wings, Special, Heal, Dodge, Attack, Zip, Sprint, Jump, Web) */}
+      <div className="absolute bottom-5 right-4 grid grid-cols-3 gap-2 pointer-events-auto">
+        <button
+          type="button"
+          aria-label="Лечение"
+          {...tapBind('healPressed')}
+          className="w-12 h-12 rounded-full border border-emerald-400/50 flex flex-col items-center justify-center text-emerald-200 active:scale-95"
+          style={{ backgroundColor: 'rgba(6, 78, 59, 0.8)' }}
+        >
+          <Heart className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Леч.</span>
+        </button>
+
+        <button
+          type="button"
+          aria-label="Суперспособность"
+          {...tapBind('specialPressed')}
+          className="w-12 h-12 rounded-full border border-purple-400/60 flex flex-col items-center justify-center text-purple-200 active:scale-95"
+          style={{ backgroundColor: 'rgba(88, 28, 135, 0.82)' }}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Супер</span>
+        </button>
+
+        <button
+          type="button"
+          aria-label="Паутинные крылья"
+          {...tapBind('glideTogglePressed')}
+          className="w-12 h-12 rounded-full border border-cyan-400/60 flex flex-col items-center justify-center text-cyan-200 active:scale-95"
+          style={{ backgroundColor: 'rgba(14, 116, 144, 0.82)' }}
+        >
+          <Feather className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Крылья</span>
+        </button>
+
         <button
           type="button"
           aria-label="Уворот"
           {...tapBind('dodgePressed')}
-          className="w-13 h-13 rounded-full border border-white/25 flex flex-col items-center justify-center text-white active:scale-95"
-          style={{ backgroundColor: 'rgba(30, 41, 59, 0.78)' }}
+          className="w-12 h-12 rounded-full border border-white/25 flex flex-col items-center justify-center text-white active:scale-95"
+          style={{ backgroundColor: 'rgba(30, 41, 59, 0.8)' }}
         >
-          <Shield className="w-4 h-4" />
-          <span className="text-[9px] font-semibold mt-0.5">Уворот</span>
+          <Shield className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Уворот</span>
         </button>
 
         <button
           type="button"
           aria-label="Удар"
           {...tapBind('attackPressed')}
-          className="w-13 h-13 rounded-full border border-amber-400/50 flex flex-col items-center justify-center text-amber-200 active:scale-95"
-          style={{ backgroundColor: 'rgba(146, 64, 14, 0.78)' }}
+          className="w-12 h-12 rounded-full border border-amber-400/50 flex flex-col items-center justify-center text-amber-200 active:scale-95"
+          style={{ backgroundColor: 'rgba(146, 64, 14, 0.8)' }}
         >
-          <Swords className="w-4 h-4" />
-          <span className="text-[9px] font-semibold mt-0.5">Удар</span>
+          <Swords className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Удар</span>
         </button>
 
         <button
           type="button"
           aria-label="Рывок на паутине"
           {...tapBind('webZipPressed')}
-          className="w-13 h-13 rounded-full border border-sky-400/50 flex flex-col items-center justify-center text-sky-200 active:scale-95"
-          style={{ backgroundColor: 'rgba(12, 74, 110, 0.8)' }}
+          className="w-12 h-12 rounded-full border border-sky-400/50 flex flex-col items-center justify-center text-sky-200 active:scale-95"
+          style={{ backgroundColor: 'rgba(12, 74, 110, 0.82)' }}
         >
-          <Zap className="w-4 h-4" />
-          <span className="text-[9px] font-semibold mt-0.5">Рывок</span>
+          <Zap className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Рывок</span>
         </button>
 
         <button
           type="button"
           aria-label="Ускорение"
           {...holdBind('sprintHeld')}
-          className="w-13 h-13 rounded-full border border-white/25 flex flex-col items-center justify-center text-white active:scale-95"
-          style={{ backgroundColor: 'rgba(30, 41, 59, 0.78)' }}
+          className="w-12 h-12 rounded-full border border-white/25 flex flex-col items-center justify-center text-white active:scale-95"
+          style={{ backgroundColor: 'rgba(30, 41, 59, 0.8)' }}
         >
-          <FastForward className="w-4 h-4" />
-          <span className="text-[9px] font-semibold mt-0.5">Бег</span>
+          <FastForward className="w-3.5 h-3.5" />
+          <span className="text-[8px] font-semibold mt-0.5">Бег</span>
         </button>
 
         <button
           type="button"
           aria-label="Прыжок"
           {...holdBind('jumpHeld')}
-          className="w-14 h-14 rounded-full border-2 border-white/35 flex flex-col items-center justify-center text-white active:scale-95"
-          style={{ backgroundColor: 'rgba(30, 58, 138, 0.82)' }}
+          className="w-13 h-13 rounded-full border-2 border-white/35 flex flex-col items-center justify-center text-white active:scale-95"
+          style={{ backgroundColor: 'rgba(30, 58, 138, 0.85)' }}
         >
-          <ArrowUp className="w-5 h-5" />
-          <span className="text-[9px] font-bold">Прыжок</span>
+          <ArrowUp className="w-4 h-4" />
+          <span className="text-[8px] font-bold">Прыжок</span>
         </button>
 
         <button
           type="button"
           aria-label="Паутина"
           {...holdBind('webHeld')}
-          className="w-16 h-16 -mt-2 rounded-full border-2 border-red-300 flex flex-col items-center justify-center text-white shadow-lg active:scale-95"
-          style={{ backgroundColor: 'rgba(220, 38, 38, 0.88)' }}
+          className="w-14 h-14 -mt-1 rounded-full border-2 border-red-300 flex flex-col items-center justify-center text-white shadow-lg active:scale-95"
+          style={{ backgroundColor: 'rgba(220, 38, 38, 0.9)' }}
         >
-          <span className="text-xs font-bold">Паутина</span>
+          <span className="text-[11px] font-bold">Паутина</span>
         </button>
       </div>
     </div>

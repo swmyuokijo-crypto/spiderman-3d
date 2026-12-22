@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { CityTextures } from './textures';
-import type { EnemyType } from './types';
+import type { EnemyType, SuitId } from './types';
 
 export interface SpiderManRig {
   root: THREE.Group;
@@ -18,6 +18,15 @@ export interface SpiderManRig {
   rightShin: THREE.Group;
   rightHandAnchor: THREE.Object3D;
   leftHandAnchor: THREE.Object3D;
+  leftWing: THREE.Mesh;
+  rightWing: THREE.Mesh;
+  spiderSenseGroup: THREE.Group;
+  primaryMat: THREE.MeshPhysicalMaterial;
+  secondaryMat: THREE.MeshPhysicalMaterial;
+  emblemMat: THREE.MeshPhysicalMaterial;
+  eyeFrameMat: THREE.MeshStandardMaterial;
+  eyeLensMat: THREE.MeshPhysicalMaterial;
+  wingMat: THREE.MeshBasicMaterial;
   shadow: THREE.Mesh;
   materials: THREE.Material[];
 }
@@ -27,16 +36,88 @@ export interface CharacterAnimState {
   speed: number;
   grounded: boolean;
   isSwinging: boolean;
+  isGliding: boolean;
   isWallRunning: boolean;
   isCeilingHanging: boolean;
   isSprinting: boolean;
+  spiderSenseActive: boolean;
   attackTimer: number;
-  attackCombo: 1 | 2 | 3;
+  attackCombo: 1 | 2 | 3 | 4;
   dodgeTimer: number;
   hurtTimer: number;
   swingPhase: number;
   handSide: 1 | -1;
   squashY: number;
+  bankAngle?: number;
+}
+
+function makeLatheLimb(radii: Array<[number, number]>, segs = 16): THREE.LatheGeometry {
+  const pts = radii.map(([r, y]) => new THREE.Vector2(Math.max(0.004, r), y));
+  const geo = new THREE.LatheGeometry(pts, segs);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createMaskHeadGeometry(): THREE.SphereGeometry {
+  const geo = new THREE.SphereGeometry(0.145, 24, 18);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+    // Taper chin & jawline cleanly toward -Z front face
+    const lower = y < 0 ? Math.min(1, -y / 0.145) : 0;
+    const widthScale = 0.88 - lower * 0.24;
+    const jawPull = lower * (z < 0 ? 0.022 : -0.018);
+    // Subtle athletic brow/crown elongation
+    const upperBack = y > 0.02 && z > 0 ? (y / 0.145) * 0.018 : 0;
+    x *= widthScale;
+    y *= 1.12;
+    z = z * 0.99 - jawPull + upperBack;
+    if (z < -0.09 && y < -0.06) y -= 0.015 * lower;
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildSpiderEmblem(mat: THREE.MeshStandardMaterial, zSign: 1 | -1, scale: number): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, 0.355, zSign * 0.148);
+
+  // Sleek sculpted diamond-teardrop spider thorax & abdomen
+  const thorax = new THREE.Mesh(makeLatheLimb([[0.005, -0.04], [0.026, -0.02], [0.032, 0.0], [0.024, 0.022], [0.005, 0.038]], 10), mat);
+  thorax.scale.set(0.95 * scale, 1.0 * scale, 0.34 * scale);
+  thorax.position.y = 0.02 * scale;
+  const abdomen = new THREE.Mesh(makeLatheLimb([[0.005, -0.06], [0.034, -0.028], [0.042, 0.008], [0.028, 0.036], [0.005, 0.046]], 10), mat);
+  abdomen.scale.set(0.88 * scale, 1.0 * scale, 0.34 * scale);
+  abdomen.position.y = -0.035 * scale;
+  g.add(thorax, abdomen);
+
+  // Curved TubeGeometry legs hugging the curved chest/back armor contour!
+  const curveBack = (z: number) => zSign * (-z * 0.18);
+  const legDefs: Array<Array<[number, number, number]>> = [
+    // Upper forward sweeping legs
+    [[0.022, 0.025, 0], [0.065, 0.065, -0.012], [0.088, 0.125, -0.038], [0.072, 0.165, -0.056]],
+    // Upper mid sweeping legs
+    [[0.028, 0.01, 0], [0.088, 0.042, -0.018], [0.132, 0.082, -0.048], [0.155, 0.118, -0.072]],
+    // Lower mid sweeping legs
+    [[0.028, -0.015, 0], [0.095, -0.032, -0.016], [0.138, -0.088, -0.044], [0.125, -0.142, -0.062]],
+    // Lower long abdomen-framing legs
+    [[0.022, -0.035, 0], [0.068, -0.078, -0.012], [0.082, -0.148, -0.032], [0.056, -0.195, -0.042]],
+  ];
+
+  legDefs.forEach((pts) => {
+    for (const side of [-1, 1] as const) {
+      const vecs = pts.map(([x, y, dz]) => new THREE.Vector3(side * x * scale, y * scale, (dz + curveBack(Math.abs(x))) * scale));
+      const curve = new THREE.CatmullRomCurve3(vecs);
+      const legGeo = new THREE.TubeGeometry(curve, 12, 0.0085 * scale, 6, false);
+      const leg = new THREE.Mesh(legGeo, mat);
+      g.add(leg);
+    }
+  });
+
+  return g;
 }
 
 export function createSpiderManRig(textures: CityTextures): SpiderManRig {
@@ -44,152 +125,287 @@ export function createSpiderManRig(textures: CityTextures): SpiderManRig {
   const body = new THREE.Group();
   root.add(body);
 
-  const redMat = new THREE.MeshStandardMaterial({
+  const primaryMat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
     map: textures.suitRed,
-    roughness: 0.42,
+    normalMap: textures.suitNormal,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughness: 0.36,
     metalness: 0.14,
+    sheen: 0.65,
+    sheenRoughness: 0.42,
+    sheenColor: new THREE.Color(0xffb4b4),
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.25,
   });
-  const blueMat = new THREE.MeshStandardMaterial({
+  const secondaryMat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
     map: textures.suitBlue,
-    roughness: 0.56,
-    metalness: 0.08,
+    normalMap: textures.suitNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.46,
+    metalness: 0.12,
+    sheen: 0.75,
+    sheenRoughness: 0.48,
+    sheenColor: new THREE.Color(0x93c5fd),
+    clearcoat: 0.06,
+    clearcoatRoughness: 0.28,
   });
-  const blackMat = new THREE.MeshStandardMaterial({
-    color: 0x101319,
-    roughness: 0.65,
-    metalness: 0.25,
-  });
-  const eyeWhiteMat = new THREE.MeshStandardMaterial({
+  // Raised crisp sculpted Advanced Suit 2.0 emblem!
+  const emblemMat = new THREE.MeshPhysicalMaterial({
     color: 0xf8fafc,
-    emissive: 0xdce8f8,
-    emissiveIntensity: 0.35,
-    roughness: 0.15,
-    metalness: 0.05,
+    emissive: 0xdbeafe,
+    emissiveIntensity: 0.2,
+    roughness: 0.22,
+    metalness: 0.38,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.14,
+  });
+  const eyeFrameMat = new THREE.MeshStandardMaterial({
+    color: 0x0b0f17,
+    roughness: 0.3,
+    metalness: 0.45,
+  });
+  const eyeLensMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    emissive: 0xe2eefc,
+    emissiveIntensity: 0.48,
+    roughness: 0.06,
+    metalness: 0.18,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
   });
   const silverMat = new THREE.MeshStandardMaterial({
-    color: 0xb8c2d0,
-    roughness: 0.28,
-    metalness: 0.82,
+    color: 0xdbe4ef,
+    roughness: 0.18,
+    metalness: 0.94,
+  });
+  const wingMat = new THREE.MeshBasicMaterial({
+    map: textures.webWingAlpha,
+    transparent: true,
+    opacity: 0.9,
+    side: THREE.DoubleSide,
+    depthWrite: false,
   });
 
-  // Hips / pelvis (pivot at 0.94m)
+  // Hips / sculpted athletic pelvis (pivot at 0.96m)
   const hips = new THREE.Group();
-  hips.position.y = 0.94;
+  hips.position.y = 0.96;
   body.add(hips);
 
-  const pelvisMesh = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.22), blueMat);
+  const pelvisGeo = makeLatheLimb(
+    [
+      [0.09, -0.11],
+      [0.148, -0.06],
+      [0.172, 0.01],
+      [0.162, 0.07],
+      [0.146, 0.11],
+    ],
+    18
+  );
+  const pelvisMesh = new THREE.Mesh(pelvisGeo, secondaryMat);
+  pelvisMesh.scale.set(1.06, 1.0, 0.74);
   pelvisMesh.castShadow = true;
   hips.add(pelvisMesh);
 
-  const beltMesh = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, 0.24), redMat);
-  beltMesh.position.y = 0.07;
+  // Sculpted chevron utility belt band
+  const beltMesh = new THREE.Mesh(
+    makeLatheLimb([[0.165, -0.028], [0.172, 0.0], [0.162, 0.032]], 18),
+    primaryMat
+  );
+  beltMesh.scale.set(1.07, 1.0, 0.75);
+  beltMesh.position.y = 0.078;
   hips.add(beltMesh);
 
-  // Torso
+  // Sculpted athletic V-taper torso (smooth musculature from waist to pecs & lats)
   const torso = new THREE.Group();
   torso.position.y = 0.09;
   hips.add(torso);
 
-  const absMesh = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.24, 0.21), blueMat);
-  absMesh.position.y = 0.13;
+  const absGeo = makeLatheLimb(
+    [
+      [0.142, 0.0],
+      [0.15, 0.09],
+      [0.168, 0.19],
+      [0.184, 0.25],
+    ],
+    18
+  );
+  const absMesh = new THREE.Mesh(absGeo, secondaryMat);
+  absMesh.scale.set(1.06, 1.0, 0.74);
   absMesh.castShadow = true;
   torso.add(absMesh);
 
-  // Red front & back chest plates
-  const chestCore = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.28, 0.24), redMat);
-  chestCore.position.y = 0.36;
+  // Broad contoured athletic chest & ribcage
+  const chestGeo = makeLatheLimb(
+    [
+      [0.162, 0.2],
+      [0.192, 0.28],
+      [0.228, 0.39],
+      [0.232, 0.46],
+      [0.195, 0.515],
+      [0.125, 0.545],
+      [0.082, 0.565],
+    ],
+    22
+  );
+  const chestCore = new THREE.Mesh(chestGeo, primaryMat);
+  chestCore.scale.set(1.08, 1.0, 0.7);
   chestCore.castShadow = true;
   torso.add(chestCore);
 
-  // Blue flank panels on chest for classic Spider-Man silhouette
-  const flankGeo = new THREE.BoxGeometry(0.08, 0.22, 0.245);
-  const flankL = new THREE.Mesh(flankGeo, blueMat);
-  flankL.position.set(-0.165, 0.3, 0);
-  const flankR = new THREE.Mesh(flankGeo, blueMat);
-  flankR.position.set(0.165, 0.3, 0);
+  // Sculpted pectoral volume accents + upper back lats
+  const pecGeo = new THREE.SphereGeometry(0.115, 14, 12);
+  pecGeo.scale(1.12, 0.74, 0.58);
+  const pecL = new THREE.Mesh(pecGeo, primaryMat);
+  pecL.position.set(-0.092, 0.395, -0.105);
+  const pecR = pecL.clone();
+  pecR.position.x = 0.092;
+  torso.add(pecL, pecR);
+
+  // Sculpted oblique rib panel overlays
+  const flankGeo = makeLatheLimb([[0.036, -0.12], [0.056, 0.0], [0.068, 0.13]], 12);
+  const flankL = new THREE.Mesh(flankGeo, secondaryMat);
+  flankL.scale.set(0.85, 1.0, 1.9);
+  flankL.position.set(-0.155, 0.28, 0.0);
+  flankL.rotation.z = -0.16;
+  const flankR = flankL.clone();
+  flankR.position.x = 0.155;
+  flankR.rotation.z = 0.16;
   torso.add(flankL, flankR);
 
-  // Classic Spider emblem on back & chest
-  const backEmblem = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), blackMat);
-  backEmblem.scale.set(1.0, 1.35, 0.28);
-  backEmblem.position.set(0, 0.37, 0.125);
-  torso.add(backEmblem);
+  // Athletic trapezius slope blending shoulders into neck
+  const trapGeo = makeLatheLimb([[0.175, 0.0], [0.145, 0.045], [0.085, 0.085]], 16);
+  const trap = new THREE.Mesh(trapGeo, primaryMat);
+  trap.scale.set(1.22, 1.0, 0.72);
+  trap.position.y = 0.48;
+  torso.add(trap);
 
-  const frontEmblem = new THREE.Mesh(new THREE.OctahedronGeometry(0.06, 0), blackMat);
-  frontEmblem.scale.set(0.9, 1.3, 0.28);
-  frontEmblem.position.set(0, 0.37, -0.125);
-  torso.add(frontEmblem);
+  // Curved TubeGeometry Spider-Man 2 Emblems (bold large back spider + sleek front chest)
+  const backEmblem = buildSpiderEmblem(emblemMat, 1, 1.38);
+  const frontEmblem = buildSpiderEmblem(emblemMat, -1, 1.04);
+  torso.add(backEmblem, frontEmblem);
 
-  // Head
+  // Head & sculpted ergonomic mask
   const head = new THREE.Group();
-  head.position.y = 0.56;
+  head.position.y = 0.545;
   torso.add(head);
 
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.085, 0.11, 10), redMat);
-  neck.position.y = 0.01;
+  const neck = new THREE.Mesh(
+    makeLatheLimb([[0.095, -0.02], [0.086, 0.045], [0.078, 0.1]], 14),
+    primaryMat
+  );
+  neck.scale.set(1.02, 1.0, 0.96);
   head.add(neck);
 
-  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.145, 16, 14), redMat);
-  cranium.scale.set(0.92, 1.08, 1.0);
-  cranium.position.y = 0.16;
+  const cranium = new THREE.Mesh(createMaskHeadGeometry(), primaryMat);
+  cranium.position.y = 0.17;
   cranium.castShadow = true;
   head.add(cranium);
 
-  // Expressive angled Spider-Man lenses (facing -Z forward)
+  // Expressive angled curved Spider-Man 2 lenses (facing -Z forward)
   const makeEye = (side: -1 | 1) => {
     const eyeGroup = new THREE.Group();
-    eyeGroup.position.set(side * 0.056, 0.175, -0.122);
-    eyeGroup.rotation.y = side * 0.32;
-    eyeGroup.rotation.z = side * 0.24;
-    const frame = new THREE.Mesh(new THREE.SphereGeometry(0.048, 10, 8), blackMat);
-    frame.scale.set(1.15, 0.72, 0.34);
-    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.036, 10, 8), eyeWhiteMat);
-    lens.scale.set(1.08, 0.62, 0.35);
+    eyeGroup.position.set(side * 0.052, 0.178, -0.118);
+    eyeGroup.rotation.y = side * 0.36;
+    eyeGroup.rotation.z = side * 0.28;
+    const frame = new THREE.Mesh(new THREE.SphereGeometry(0.048, 14, 12), eyeFrameMat);
+    frame.scale.set(1.22, 0.7, 0.3);
+    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.038, 14, 12), eyeLensMat);
+    lens.scale.set(1.16, 0.6, 0.32);
     lens.position.z = -0.008;
     eyeGroup.add(frame, lens);
     return eyeGroup;
   };
   head.add(makeEye(-1), makeEye(1));
 
-  // Arms helper
+  // Spider-Sense comic lightning arcs around the head (toggled on enemy telegraph!)
+  const spiderSenseGroup = new THREE.Group();
+  spiderSenseGroup.position.y = 0.33;
+  spiderSenseGroup.visible = false;
+  const senseMat = new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide });
+  const senseRingMat = new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide });
+  for (let i = 0; i < 6; i++) {
+    const a = -Math.PI * 0.42 + (i / 5) * Math.PI * 0.84;
+    const spike = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.15, 4), i % 2 === 0 ? senseMat : senseRingMat);
+    spike.position.set(Math.sin(a) * 0.24, Math.cos(a) * 0.18, 0);
+    spike.rotation.z = -a;
+    spiderSenseGroup.add(spike);
+  }
+  head.add(spiderSenseGroup);
+
+  // Sculpted arms helper (rounded deltoids, muscular biceps, tapered forearms, contoured gloved hands)
   const makeArm = (side: -1 | 1) => {
     const arm = new THREE.Group();
-    arm.position.set(side * 0.25, 0.45, 0);
+    // Tucked naturally inside chest/trapezius slope so no toy ball-joint gap appears
+    arm.position.set(side * 0.215, 0.452, 0);
 
-    const shoulder = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), redMat);
+    // Sculpted deltoid cap blended smoothly into upper torso
+    const shoulder = new THREE.Mesh(new THREE.SphereGeometry(0.086, 16, 12), primaryMat);
+    shoulder.scale.set(1.06, 0.96, 0.92);
+    shoulder.position.set(-side * 0.005, -0.012, 0);
     shoulder.castShadow = true;
     arm.add(shoulder);
 
-    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.05, 0.28, 10), blueMat);
-    upper.position.y = -0.15;
+    // Athletic bicep/tricep profile
+    const upperGeo = makeLatheLimb(
+      [
+        [0.052, -0.295],
+        [0.058, -0.22],
+        [0.073, -0.14],
+        [0.076, -0.06],
+        [0.068, 0.0],
+      ],
+      16
+    );
+    const upper = new THREE.Mesh(upperGeo, secondaryMat);
+    upper.scale.set(0.96, 1.0, 1.04);
     upper.castShadow = true;
     arm.add(upper);
 
     const forearm = new THREE.Group();
-    forearm.position.y = -0.29;
+    forearm.position.y = -0.295;
     arm.add(forearm);
 
-    const elbow = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 8), redMat);
+    const elbow = new THREE.Mesh(new THREE.SphereGeometry(0.054, 12, 10), primaryMat);
     forearm.add(elbow);
 
-    const lower = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.04, 0.25, 10), redMat);
-    lower.position.y = -0.13;
+    // Sculpted tapered forearm with brachioradialis fullness
+    const lowerGeo = makeLatheLimb(
+      [
+        [0.036, -0.245],
+        [0.044, -0.16],
+        [0.061, -0.065],
+        [0.053, 0.0],
+      ],
+      16
+    );
+    const lower = new THREE.Mesh(lowerGeo, primaryMat);
+    lower.scale.set(0.98, 1.0, 1.05);
     lower.castShadow = true;
     forearm.add(lower);
 
-    // Metallic web-shooter cuff
-    const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.045, 10), silverMat);
-    cuff.position.y = -0.23;
-    forearm.add(cuff);
+    // Detailed dual-part metallic web-shooter cuff + nozzle
+    const cuffRing = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.042, 0.038, 14), silverMat);
+    cuffRing.position.y = -0.22;
+    const nozzle = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.052, 0.024), eyeFrameMat);
+    nozzle.position.set(0, -0.23, -0.038);
+    forearm.add(cuffRing, nozzle);
 
-    const hand = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.095, 0.055), redMat);
-    hand.position.y = -0.29;
-    forearm.add(hand);
+    // Contoured athletic gloved hand (palm + thumb + curled fingers)
+    const palm = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), primaryMat);
+    palm.scale.set(0.82, 1.15, 0.56);
+    palm.position.set(0, -0.285, 0);
+    const fingers = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.055, 0.034), primaryMat);
+    fingers.position.set(0, -0.32, -0.014);
+    fingers.rotation.x = 0.25;
+    const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.012, 0.026, 4, 6), primaryMat);
+    thumb.position.set(-side * 0.028, -0.282, -0.022);
+    thumb.rotation.z = side * 0.45;
+    forearm.add(palm, fingers, thumb);
 
     const anchor = new THREE.Object3D();
-    anchor.position.set(0, -0.32, 0);
+    anchor.position.set(0, -0.32, -0.01);
     forearm.add(anchor);
 
     return { arm, forearm, anchor };
@@ -199,32 +415,90 @@ export function createSpiderManRig(textures: CityTextures): SpiderManRig {
   const ra = makeArm(1);
   torso.add(la.arm, ra.arm);
 
-  // Legs helper
+  // Articulated 3D Web Wings fanning cleanly between arms and ribs when gliding!
+  const wingGeo = new THREE.PlaneGeometry(0.72, 0.64);
+  const leftWing = new THREE.Mesh(wingGeo, wingMat);
+  leftWing.position.set(-0.46, 0.24, 0.04);
+  leftWing.rotation.set(0, 0, Math.PI * 0.5);
+  leftWing.scale.set(0.05, 0.05, 0.05);
+  leftWing.visible = false;
+
+  const rightWing = new THREE.Mesh(wingGeo, wingMat);
+  rightWing.position.set(0.46, 0.24, 0.04);
+  rightWing.rotation.set(0, Math.PI, Math.PI * 0.5);
+  rightWing.scale.set(0.05, 0.05, 0.05);
+  rightWing.visible = false;
+  torso.add(leftWing, rightWing);
+
+  // Sculpted muscular legs helper
   const makeLeg = (side: -1 | 1) => {
     const leg = new THREE.Group();
-    leg.position.set(side * 0.11, -0.05, 0);
+    leg.position.set(side * 0.112, -0.045, 0);
 
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.062, 0.42, 10), blueMat);
-    thigh.position.y = -0.21;
+    // Muscular quad & hamstring profile
+    const thighGeo = makeLatheLimb(
+      [
+        [0.062, -0.435],
+        [0.072, -0.33],
+        [0.094, -0.19],
+        [0.1, -0.07],
+        [0.088, 0.02],
+      ],
+      16
+    );
+    const thigh = new THREE.Mesh(thighGeo, secondaryMat);
+    thigh.scale.set(0.95, 1.0, 1.06);
     thigh.castShadow = true;
     leg.add(thigh);
 
     const shin = new THREE.Group();
-    shin.position.y = -0.43;
+    shin.position.y = -0.435;
     leg.add(shin);
 
-    const knee = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), blueMat);
+    // Rounded patella knee joint
+    const knee = new THREE.Mesh(new THREE.SphereGeometry(0.064, 14, 10), secondaryMat);
+    knee.scale.set(0.96, 1.05, 1.0);
     shin.add(knee);
 
-    const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.048, 0.41, 10), redMat);
-    calf.position.y = -0.21;
+    // Defined gastrocnemius calf tapering smoothly to athletic ankle
+    const calfGeo = makeLatheLimb(
+      [
+        [0.042, -0.415],
+        [0.048, -0.31],
+        [0.074, -0.175],
+        [0.072, -0.07],
+        [0.058, 0.0],
+      ],
+      16
+    );
+    const calf = new THREE.Mesh(calfGeo, primaryMat);
+    calf.scale.set(0.94, 1.0, 1.06);
+    calf.position.z = 0.008;
     calf.castShadow = true;
     shin.add(calf);
 
-    const boot = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.09, 0.22), redMat);
-    boot.position.set(0, -0.42, -0.055);
-    boot.castShadow = true;
-    shin.add(boot);
+    // Sculpted subtle upper boot collar blending smoothly into calf (no clunky black hose band!)
+    const bootCollar = new THREE.Mesh(
+      makeLatheLimb([[0.068, -0.02], [0.072, 0.028]], 16),
+      primaryMat
+    );
+    bootCollar.scale.set(0.95, 1.0, 1.07);
+    bootCollar.position.set(0, -0.055, 0.006);
+    shin.add(bootCollar);
+
+    // Sculpted athletic sneaker-boot (rounded heel, arch, forefoot & dark sole!)
+    const heel = new THREE.Mesh(new THREE.SphereGeometry(0.056, 12, 10), primaryMat);
+    heel.scale.set(0.95, 0.85, 1.25);
+    heel.position.set(0, -0.425, 0.01);
+    const forefoot = new THREE.Mesh(new THREE.CapsuleGeometry(0.048, 0.11, 6, 10), primaryMat);
+    forefoot.rotation.x = Math.PI / 2;
+    forefoot.scale.set(1.06, 1.0, 0.68);
+    forefoot.position.set(0, -0.442, -0.092);
+    const sole = new THREE.Mesh(new THREE.BoxGeometry(0.105, 0.024, 0.245), eyeFrameMat);
+    sole.position.set(0, -0.468, -0.052);
+    heel.castShadow = true;
+    forefoot.castShadow = true;
+    shin.add(heel, forefoot, sole);
 
     return { leg, shin };
   };
@@ -237,10 +511,10 @@ export function createSpiderManRig(textures: CityTextures): SpiderManRig {
   const shadowMat = new THREE.MeshBasicMaterial({
     map: textures.contactShadow,
     transparent: true,
-    opacity: 0.48,
+    opacity: 0.52,
     depthWrite: false,
   });
-  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 1.5), shadowMat);
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 1.55), shadowMat);
   shadow.rotation.x = -Math.PI / 2;
   shadow.position.y = 0.03;
   root.add(shadow);
@@ -261,13 +535,126 @@ export function createSpiderManRig(textures: CityTextures): SpiderManRig {
     rightShin: rl.shin,
     rightHandAnchor: ra.anchor,
     leftHandAnchor: la.anchor,
+    leftWing,
+    rightWing,
+    spiderSenseGroup,
+    primaryMat,
+    secondaryMat,
+    emblemMat,
+    eyeFrameMat,
+    eyeLensMat,
+    wingMat,
     shadow,
-    materials: [redMat, blueMat, blackMat, eyeWhiteMat, silverMat, shadowMat],
+    materials: [primaryMat, secondaryMat, emblemMat, eyeFrameMat, eyeLensMat, silverMat, wingMat, shadowMat],
   };
 }
 
+export function applySuit(rig: SpiderManRig, suit: SuitId, textures: CityTextures): void {
+  if (suit === 'advanced') {
+    rig.primaryMat.map = textures.suitRed;
+    rig.primaryMat.roughness = 0.36;
+    rig.primaryMat.metalness = 0.14;
+    rig.primaryMat.sheen = 0.65;
+    rig.primaryMat.sheenColor.setHex(0xffb4b4);
+    rig.primaryMat.clearcoat = 0.08;
+    rig.secondaryMat.map = textures.suitBlue;
+    rig.secondaryMat.roughness = 0.46;
+    rig.secondaryMat.metalness = 0.12;
+    rig.secondaryMat.sheen = 0.75;
+    rig.secondaryMat.sheenColor.setHex(0x93c5fd);
+    rig.secondaryMat.clearcoat = 0.06;
+    rig.emblemMat.color.setHex(0xf8fafc);
+    rig.emblemMat.emissive.setHex(0xdbeafe);
+    rig.emblemMat.emissiveIntensity = 0.2;
+    rig.eyeFrameMat.color.setHex(0x0b0f17);
+    rig.eyeLensMat.color.setHex(0xffffff);
+    rig.eyeLensMat.emissive.setHex(0xe2eefc);
+    rig.wingMat.color.setHex(0xe0f2fe);
+  } else if (suit === 'symbiote') {
+    // Sleek glossy liquid-alien black armor with fierce white emblem & violet iridescent sheen
+    rig.primaryMat.map = textures.suitSymbiote;
+    rig.primaryMat.roughness = 0.12;
+    rig.primaryMat.metalness = 0.62;
+    rig.primaryMat.sheen = 0.55;
+    rig.primaryMat.sheenColor.setHex(0xd8b4fe);
+    rig.primaryMat.clearcoat = 0.95;
+    rig.secondaryMat.map = textures.suitSymbiote;
+    rig.secondaryMat.roughness = 0.1;
+    rig.secondaryMat.metalness = 0.68;
+    rig.secondaryMat.sheen = 0.55;
+    rig.secondaryMat.sheenColor.setHex(0xc084fc);
+    rig.secondaryMat.clearcoat = 1.0;
+    rig.emblemMat.color.setHex(0xffffff);
+    rig.emblemMat.emissive.setHex(0xc084fc);
+    rig.emblemMat.emissiveIntensity = 0.42;
+    rig.eyeFrameMat.color.setHex(0x120e1c);
+    rig.eyeLensMat.color.setHex(0xfaf5ff);
+    rig.eyeLensMat.emissive.setHex(0xd8b4fe);
+    rig.wingMat.color.setHex(0xa855f7);
+  } else {
+    // Miles Morales carbon-black & crimson bio-electric suit
+    rig.primaryMat.map = textures.suitMilesRed;
+    rig.primaryMat.roughness = 0.38;
+    rig.primaryMat.metalness = 0.18;
+    rig.primaryMat.sheen = 0.62;
+    rig.primaryMat.sheenColor.setHex(0xfca5a5);
+    rig.primaryMat.clearcoat = 0.14;
+    rig.secondaryMat.map = textures.suitMilesBlack;
+    rig.secondaryMat.roughness = 0.42;
+    rig.secondaryMat.metalness = 0.28;
+    rig.secondaryMat.sheen = 0.6;
+    rig.secondaryMat.sheenColor.setHex(0x7dd3fc);
+    rig.secondaryMat.clearcoat = 0.12;
+    rig.emblemMat.color.setHex(0xef4444);
+    rig.emblemMat.emissive.setHex(0xdc2626);
+    rig.emblemMat.emissiveIntensity = 0.62;
+    rig.eyeFrameMat.color.setHex(0xdc2626);
+    rig.eyeLensMat.color.setHex(0xf8fafc);
+    rig.eyeLensMat.emissive.setHex(0x38bdf8);
+    rig.wingMat.color.setHex(0x38bdf8);
+  }
+  rig.primaryMat.needsUpdate = true;
+  rig.secondaryMat.needsUpdate = true;
+}
+
 export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void {
-  const { time, speed, grounded, isSwinging, isWallRunning, isCeilingHanging, isSprinting, attackTimer, attackCombo, dodgeTimer, hurtTimer, squashY } = s;
+  const {
+    time,
+    speed,
+    grounded,
+    isSwinging,
+    isGliding,
+    isWallRunning,
+    isCeilingHanging,
+    isSprinting,
+    spiderSenseActive,
+    attackTimer,
+    attackCombo,
+    dodgeTimer,
+    hurtTimer,
+    squashY,
+    bankAngle = 0,
+  } = s;
+
+  // Toggle Spider-Sense lightning halo
+  rig.spiderSenseGroup.visible = spiderSenseActive;
+  if (spiderSenseActive) {
+    const pulse = 1.0 + Math.sin(time * 28) * 0.22;
+    rig.spiderSenseGroup.scale.setScalar(pulse);
+    rig.spiderSenseGroup.rotation.z = Math.sin(time * 22) * 0.1;
+  }
+
+  // Smoothly flare or tuck 3D Web Wings
+  const wingTarget = isGliding ? 1 : 0.01;
+  const curW = rig.leftWing.scale.x;
+  const nextW = curW + (wingTarget - curW) * 0.28;
+  rig.leftWing.visible = nextW > 0.06;
+  rig.rightWing.visible = nextW > 0.06;
+  if (rig.leftWing.visible) {
+    const flutter = isGliding ? 1 + Math.sin(time * 22) * 0.04 : 1;
+    rig.leftWing.scale.set(nextW * 1.15, nextW * flutter, 1);
+    rig.rightWing.scale.set(nextW * 1.15, nextW * flutter, 1);
+  }
 
   // Squash & stretch bounce recovery
   const sxz = 1 / Math.sqrt(Math.max(0.55, squashY));
@@ -279,7 +666,7 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
   rig.hips.rotation.set(0, 0, 0);
   rig.torso.rotation.set(0, 0, 0);
   rig.head.rotation.set(0, 0, 0);
-  rig.hips.position.y = 0.94;
+  rig.hips.position.y = 0.96;
 
   if (hurtTimer > 0) {
     rig.torso.rotation.x = -0.35;
@@ -305,34 +692,40 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
 
   if (attackTimer > 0) {
     const t = Math.sin((attackTimer / 0.28) * Math.PI);
-    rig.torso.rotation.y = attackCombo === 2 ? -0.8 * t : 0.75 * t;
-    rig.torso.rotation.x = 0.25 * t;
+    rig.torso.rotation.y = attackCombo === 2 ? -0.8 * t : attackCombo === 4 ? Math.PI * 2 * t * 0.5 : 0.75 * t;
+    rig.torso.rotation.x = attackCombo === 4 ? 0.55 * t : 0.25 * t;
     if (attackCombo === 1) {
-      rig.rightArm.rotation.set(1.5 * t, 0, 0.15);
+      rig.rightArm.rotation.set(1.55 * t, 0, 0.15);
       rig.rightForearm.rotation.x = 0.2;
       rig.leftArm.rotation.set(-0.4, 0, -0.35);
       rig.leftLeg.rotation.x = 0.35;
       rig.rightLeg.rotation.x = -0.35;
     } else if (attackCombo === 2) {
-      rig.leftArm.rotation.set(1.65 * t, 0, -0.15);
+      rig.leftArm.rotation.set(1.7 * t, 0, -0.15);
       rig.leftForearm.rotation.x = 0.25;
       rig.rightArm.rotation.set(-0.5, 0, 0.3);
       rig.leftLeg.rotation.x = -0.4;
       rig.rightLeg.rotation.x = 0.4;
-    } else {
-      // Dynamic spinning roundhouse kick!
+    } else if (attackCombo === 3) {
+      // Dynamic spinning roundhouse kick
       rig.torso.rotation.x = -0.3 * t;
-      rig.rightLeg.rotation.set(1.6 * t, 0, 0.35 * t);
+      rig.rightLeg.rotation.set(1.65 * t, 0, 0.35 * t);
       rig.rightShin.rotation.x = -0.15;
       rig.leftLeg.rotation.x = -0.25;
       rig.leftArm.rotation.set(-0.7, 0, -0.9);
       rig.rightArm.rotation.set(-0.5, 0, 0.8);
+    } else {
+      // 4th hit acrobatic double-palm / ground-slam finisher
+      rig.body.position.y = Math.sin((attackTimer / 0.28) * Math.PI) * 0.45;
+      rig.rightArm.rotation.set(2.1 * t, 0, 0.35);
+      rig.leftArm.rotation.set(2.1 * t, 0, -0.35);
+      rig.leftLeg.rotation.x = 0.65 * t;
+      rig.rightLeg.rotation.x = 0.65 * t;
     }
     return;
   }
 
   if (isCeilingHanging) {
-    // Upside-down Spider-Man perched on skybridge/overhang
     rig.body.rotation.x = Math.PI;
     rig.body.position.y = 1.82;
     rig.hips.position.y = 0.76;
@@ -348,29 +741,46 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
     return;
   }
 
+  if (isGliding) {
+    // Iconic horizontal Spider-Man 2 Web Wings soaring pose with dynamic banking roll!
+    rig.body.rotation.x = -1.28;
+    rig.body.rotation.z = bankAngle * 0.55;
+    rig.body.position.y = 0.45;
+    rig.head.rotation.x = 0.95;
+    rig.leftArm.rotation.set(0.15, 0, -1.32);
+    rig.leftForearm.rotation.x = 0.1;
+    rig.rightArm.rotation.set(0.15, 0, 1.32);
+    rig.rightForearm.rotation.x = 0.1;
+    rig.leftLeg.rotation.x = -0.18 + Math.sin(time * 8) * 0.04;
+    rig.leftShin.rotation.x = -0.18;
+    rig.rightLeg.rotation.x = -0.18 - Math.sin(time * 8) * 0.04;
+    rig.rightShin.rotation.x = -0.18;
+    return;
+  }
+
   if (isSwinging) {
-    // Iconic heroic web-swing pose: one arm raised grabbing the web line, body leaned into arc!
     const swing = s.swingPhase;
-    rig.body.rotation.x = 0.38 + Math.sin(swing) * 0.14;
+    rig.body.rotation.x = 0.42 + Math.sin(swing) * 0.14;
+    rig.body.rotation.z = bankAngle * 0.35;
     rig.torso.rotation.y = s.handSide * 0.25;
     rig.head.rotation.x = -0.32;
 
     if (s.handSide === 1) {
-      rig.rightArm.rotation.set(2.55, 0, 0.22);
+      rig.rightArm.rotation.set(2.58, 0, 0.22);
       rig.rightForearm.rotation.x = 0.12;
       rig.leftArm.rotation.set(-0.6, 0, -0.65);
       rig.leftForearm.rotation.x = 0.55;
-      rig.leftLeg.rotation.x = 0.95;
-      rig.leftShin.rotation.x = -1.15;
+      rig.leftLeg.rotation.x = 0.98;
+      rig.leftShin.rotation.x = -1.18;
       rig.rightLeg.rotation.x = -0.25;
       rig.rightShin.rotation.x = -0.5;
     } else {
-      rig.leftArm.rotation.set(2.55, 0, -0.22);
+      rig.leftArm.rotation.set(2.58, 0, -0.22);
       rig.leftForearm.rotation.x = 0.12;
       rig.rightArm.rotation.set(-0.6, 0, 0.65);
       rig.rightForearm.rotation.x = 0.55;
-      rig.rightLeg.rotation.x = 0.95;
-      rig.rightShin.rotation.x = -1.15;
+      rig.rightLeg.rotation.x = 0.98;
+      rig.rightShin.rotation.x = -1.18;
       rig.leftLeg.rotation.x = -0.25;
       rig.leftShin.rotation.x = -0.5;
     }
@@ -394,10 +804,9 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
   }
 
   if (!grounded) {
-    // Dynamic airborne acrobatic pose
-    rig.torso.rotation.x = 0.46;
-    rig.head.rotation.x = -0.28;
-    rig.leftLeg.rotation.x = 0.72;
+    rig.torso.rotation.x = 0.48;
+    rig.head.rotation.x = -0.3;
+    rig.leftLeg.rotation.x = 0.74;
     rig.leftShin.rotation.x = -0.95;
     rig.rightLeg.rotation.x = -0.28;
     rig.rightShin.rotation.x = -0.65;
@@ -409,12 +818,11 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
   }
 
   if (speed > 0.4) {
-    // Distance/speed-synced running or sprinting stride
     const freq = isSprinting ? 14 : 9.5;
     const cycle = time * freq;
     const amp = Math.min(1.05, 0.45 + speed * 0.032);
-    rig.hips.position.y = 0.92 + Math.abs(Math.sin(cycle)) * (isSprinting ? 0.11 : 0.06);
-    rig.torso.rotation.x = isSprinting ? 0.36 : 0.18;
+    rig.hips.position.y = 0.94 + Math.abs(Math.sin(cycle)) * (isSprinting ? 0.11 : 0.06);
+    rig.torso.rotation.x = isSprinting ? 0.38 : 0.18;
     rig.torso.rotation.y = Math.sin(cycle) * 0.12;
     rig.head.rotation.x = isSprinting ? -0.25 : -0.1;
 
@@ -430,19 +838,21 @@ export function animateSpiderMan(rig: SpiderManRig, s: CharacterAnimState): void
     return;
   }
 
-  // Heroic Spider-Man crouched idle breathing
-  const breathe = Math.sin(time * 2.4);
-  rig.hips.position.y = 0.9 + breathe * 0.015;
-  rig.torso.rotation.x = 0.08 + breathe * 0.02;
-  rig.head.rotation.x = -0.05;
-  rig.leftArm.rotation.set(0.1, 0, -0.22 - breathe * 0.03);
-  rig.leftForearm.rotation.x = 0.38;
-  rig.rightArm.rotation.set(0.1, 0, 0.22 + breathe * 0.03);
-  rig.rightForearm.rotation.x = 0.38;
-  rig.leftLeg.rotation.x = 0.12;
-  rig.leftShin.rotation.x = -0.18;
-  rig.rightLeg.rotation.x = -0.08;
-  rig.rightShin.rotation.x = -0.12;
+  // Dynamic heroic athletic Spider-Man 2 idle stance (confident combat readiness)
+  const breathe = Math.sin(time * 2.2);
+  rig.hips.position.y = 0.89 + breathe * 0.012;
+  rig.hips.rotation.y = 0.16;
+  rig.torso.rotation.x = 0.12 + breathe * 0.02;
+  rig.torso.rotation.y = -0.14;
+  rig.head.rotation.set(-0.08, 0.04, 0);
+  rig.leftArm.rotation.set(0.22, 0, -0.18 - breathe * 0.02);
+  rig.leftForearm.rotation.x = 0.56;
+  rig.rightArm.rotation.set(0.08, 0, 0.2 + breathe * 0.02);
+  rig.rightForearm.rotation.x = 0.46;
+  rig.leftLeg.rotation.set(0.22, 0, -0.08);
+  rig.leftShin.rotation.x = -0.34;
+  rig.rightLeg.rotation.set(-0.14, 0, 0.08);
+  rig.rightShin.rotation.x = -0.22;
 }
 
 export interface EnemyRig {
@@ -478,90 +888,143 @@ export function createEnemyRig(type: EnemyType, textures: CityTextures): EnemyRi
   const accentMat = new THREE.MeshStandardMaterial({
     color: accentHex,
     emissive: accentHex,
-    emissiveIntensity: 0.35,
-    roughness: 0.35,
+    emissiveIntensity: 0.4,
+    roughness: 0.32,
   });
 
   const hips = new THREE.Group();
   hips.position.y = 0.9;
   body.add(hips);
 
-  const chestW = type === 'heavy' ? 0.56 : 0.38;
-  const chest = new THREE.Mesh(new THREE.BoxGeometry(chestW, 0.52, 0.28), torsoMat);
-  chest.position.y = 0.28;
-  chest.castShadow = true;
-  hips.add(chest);
+  const beltMat = new THREE.MeshStandardMaterial({ color: 0x11151c, roughness: 0.52, metalness: 0.35 });
+  const skinMatAlt = new THREE.MeshStandardMaterial({ color: 0x8f6246, roughness: 0.72 });
 
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(chestW + 0.02, 0.1, 0.29), accentMat);
-  stripe.position.y = 0.42;
+  const chestW = type === 'heavy' ? 0.52 : 0.38;
+  // Sculpted upper torso + tactical ballistic armor vest
+  const torsoBase = new THREE.Mesh(
+    makeLatheLimb([[0.15, 0.0], [0.175, 0.18], [0.205, 0.42], [0.16, 0.53]], 14),
+    torsoMat
+  );
+  torsoBase.scale.set(type === 'heavy' ? 1.32 : 1.05, 1.0, 0.72);
+  torsoBase.castShadow = true;
+  hips.add(torsoBase);
+
+  const vest = new THREE.Mesh(
+    new THREE.BoxGeometry(chestW * 0.88, 0.36, 0.28),
+    type === 'heavy' ? beltMat : torsoMat
+  );
+  vest.position.set(0, 0.31, 0);
+  vest.castShadow = true;
+  hips.add(vest);
+
+  // Tactical mag pouches & utility belt
+  const belt = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.165, 0.075, 14), beltMat);
+  belt.scale.set(type === 'heavy' ? 1.28 : 1.06, 1.0, 0.78);
+  belt.position.y = 0.04;
+  hips.add(belt);
+  for (let p = -1; p <= 1; p++) {
+    const pouch = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, 0.05), beltMat);
+    pouch.position.set(p * 0.095, 0.2, -0.155);
+    hips.add(pouch);
+  }
+
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(chestW * 0.84, 0.055, 0.295), accentMat);
+  stripe.position.y = 0.41;
   hips.add(stripe);
 
-  // Heavy shoulder armor pads
   if (type === 'heavy') {
-    const padGeo = new THREE.BoxGeometry(0.22, 0.18, 0.32);
+    const padGeo = new THREE.SphereGeometry(0.145, 12, 10);
+    padGeo.scale(1.1, 0.85, 1.15);
     const padL = new THREE.Mesh(padGeo, accentMat);
-    padL.position.set(-0.34, 0.48, 0);
-    const padR = new THREE.Mesh(padGeo, accentMat);
-    padR.position.set(0.34, 0.48, 0);
+    padL.position.set(-0.31, 0.45, 0);
+    const padR = padL.clone();
+    padR.position.x = 0.31;
     hips.add(padL, padR);
   }
 
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), type === 'shooter' ? torsoMat : skinMat);
-  head.position.y = 0.69;
+  // Sculpted neck + head + tactical helmet/balaclava & goggles
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.08, 0.1, 10), torsoMat);
+  neck.position.y = 0.56;
+  const headSkinMat = skinMat.clone();
+  headSkinMat.color.lerp(skinMatAlt.color, 0.3);
+  const head = new THREE.Mesh(createMaskHeadGeometry(), type === 'shooter' ? torsoMat : headSkinMat);
+  head.position.y = 0.695;
   head.castShadow = true;
-  hips.add(head);
+  hips.add(neck, head);
 
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.06, 0.12), accentMat);
-  visor.position.set(0, 0.71, -0.1);
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.152, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), beltMat);
+  helmet.scale.set(0.92, 1.02, 1.04);
+  helmet.position.y = 0.725;
+  hips.add(helmet);
+
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.055, 0.09), accentMat);
+  visor.position.set(0, 0.71, -0.115);
   hips.add(visor);
 
-  const leftArm = new THREE.Group();
-  leftArm.position.set(-(chestW / 2 + 0.08), 0.48, 0);
-  const laMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.52, 0.12), torsoMat);
-  laMesh.position.y = -0.22;
-  leftArm.add(laMesh);
-  hips.add(leftArm);
-
-  const rightArm = new THREE.Group();
-  rightArm.position.set(chestW / 2 + 0.08, 0.48, 0);
-  const raMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.52, 0.12), torsoMat);
-  raMesh.position.y = -0.22;
-  rightArm.add(raMesh);
-  hips.add(rightArm);
+  // Articulated sculpted arms with gloves
+  const makeEnemyArm = (side: -1 | 1) => {
+    const arm = new THREE.Group();
+    arm.position.set(side * (chestW * 0.5 + 0.065), 0.455, 0);
+    const deltoid = new THREE.Mesh(new THREE.SphereGeometry(0.082, 10, 8), torsoMat);
+    const limb = new THREE.Mesh(makeLatheLimb([[0.044, -0.49], [0.058, -0.25], [0.072, -0.02]], 10), torsoMat);
+    limb.castShadow = true;
+    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), beltMat);
+    glove.position.y = -0.52;
+    arm.add(deltoid, limb, glove);
+    return arm;
+  };
+  const leftArm = makeEnemyArm(-1);
+  const rightArm = makeEnemyArm(1);
+  hips.add(leftArm, rightArm);
 
   let laserLine: THREE.Mesh | null = null;
   if (type === 'shooter') {
-    const rifle = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.48), pantsMat);
-    rifle.position.set(0, -0.22, -0.26);
+    // Detailed tactical carbine (stock, receiver, barrel, optic sight & laser)
+    const rifle = new THREE.Group();
+    rifle.position.set(0, -0.34, -0.2);
+    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.09, 0.42), beltMat);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.34, 8), beltMat);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0.018, -0.34);
+    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.042, 0.14), accentMat);
+    optic.position.set(0, 0.068, -0.04);
+    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.14, 0.068), beltMat);
+    mag.position.set(0, -0.085, -0.1);
+    mag.rotation.x = 0.16;
+    rifle.add(receiver, barrel, optic, mag);
     rightArm.add(rifle);
 
     const laserMat = new THREE.MeshBasicMaterial({
       color: 0xff3030,
       transparent: true,
-      opacity: 0.75,
+      opacity: 0.78,
     });
-    laserLine = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 22, 6), laserMat);
+    laserLine = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 22, 6), laserMat);
     laserLine.rotation.x = Math.PI / 2;
-    laserLine.position.set(0, -0.2, -11.4);
+    laserLine.position.set(0, -0.32, -11.6);
     laserLine.visible = false;
     rightArm.add(laserLine);
   }
 
-  const leftLeg = new THREE.Group();
-  leftLeg.position.set(-0.12, -0.04, 0);
-  const llMesh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.78, 0.16), pantsMat);
-  llMesh.position.y = -0.4;
-  leftLeg.add(llMesh);
-  hips.add(leftLeg);
+  // Sculpted armored legs with kneepads & heavy boots
+  const makeEnemyLeg = (side: -1 | 1) => {
+    const leg = new THREE.Group();
+    leg.position.set(side * 0.115, -0.04, 0);
+    const mesh = new THREE.Mesh(makeLatheLimb([[0.052, -0.82], [0.068, -0.45], [0.092, -0.15], [0.088, 0.0]], 12), pantsMat);
+    mesh.castShadow = true;
+    const kneePad = new THREE.Mesh(new THREE.SphereGeometry(0.062, 8, 8), beltMat);
+    kneePad.scale.set(0.95, 1.0, 0.85);
+    kneePad.position.set(0, -0.42, -0.045);
+    const boot = new THREE.Mesh(new THREE.CapsuleGeometry(0.054, 0.11, 5, 8), beltMat);
+    boot.rotation.x = Math.PI / 2;
+    boot.position.set(0, -0.84, -0.05);
+    leg.add(mesh, kneePad, boot);
+    return leg;
+  };
+  const leftLeg = makeEnemyLeg(-1);
+  const rightLeg = makeEnemyLeg(1);
+  hips.add(leftLeg, rightLeg);
 
-  const rightLeg = new THREE.Group();
-  rightLeg.position.set(0.12, -0.04, 0);
-  const rlMesh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.78, 0.16), pantsMat);
-  rlMesh.position.y = -0.4;
-  rightLeg.add(rlMesh);
-  hips.add(rightLeg);
-
-  // Overhead miniature HP bar
   const hpBg = new THREE.Mesh(
     new THREE.PlaneGeometry(0.9, 0.1),
     new THREE.MeshBasicMaterial({ color: 0x0f172a, side: THREE.DoubleSide })

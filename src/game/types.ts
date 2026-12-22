@@ -4,11 +4,14 @@ export type GraphicsQuality = 'low' | 'medium' | 'high';
 export type TimeOfDayMode = 'day' | 'sunset' | 'night' | 'auto';
 export type WeatherMode = 'clear' | 'rain' | 'fog' | 'storm';
 export type TouchControlsMode = 'auto' | 'on' | 'off';
+export type SuitId = 'advanced' | 'symbiote' | 'miles';
+export type ColorGradeMode = 'cinema' | 'neon' | 'natural';
 
 export interface GraphicsSettings {
   quality: GraphicsQuality;
   timeOfDay: TimeOfDayMode;
   weather: WeatherMode;
+  colorGrade: ColorGradeMode;
   shadows: boolean;
   reflections: boolean;
 }
@@ -24,6 +27,7 @@ export interface ControlSettings {
 export interface GameSettings {
   graphics: GraphicsSettings;
   controls: ControlSettings;
+  suit: SuitId;
 }
 
 export interface SavedProgress {
@@ -59,6 +63,15 @@ export interface BuildingCollider {
   overhangY?: number;
 }
 
+export interface WindTunnel {
+  id: string;
+  start: Vec3;
+  end: Vec3;
+  dir: Vec3;
+  length: number;
+  radius: number;
+}
+
 export interface WebAnchorCandidate {
   point: Vec3;
   distance: number;
@@ -88,6 +101,8 @@ export interface HudSnapshot {
   maxHp: number;
   stamina: number;
   maxStamina: number;
+  focus: number; // 0..100 for Focus Heal & Finishers
+  maxFocus: number;
   speedKmh: number;
   altitudeM: number;
   score: number;
@@ -99,8 +114,12 @@ export interface HudSnapshot {
   collectiblesFound: number;
   collectiblesTotal: number;
   isSwinging: boolean;
+  isGliding: boolean;
   isWallRunning: boolean;
   isCeilingHanging: boolean;
+  inWindTunnel: boolean;
+  spiderSenseActive: boolean;
+  suit: SuitId;
   hasWebAnchor: boolean;
   anchorScreenX: number;
   anchorScreenY: number;
@@ -110,8 +129,11 @@ export interface HudSnapshot {
   toastKind: 'info' | 'success' | 'danger';
   timeLabel: string;
   weather: WeatherMode;
+  colorGrade: ColorGradeMode;
   dodgeCooldown: number;
   webZipCooldown: number;
+  specialCooldown: number;
+  specialMaxCooldown: number;
   districtName: string;
 }
 
@@ -125,11 +147,45 @@ export interface GameOverSnapshot {
   timeSurvivedSec: number;
 }
 
+export const SUIT_META: Record<
+  SuitId,
+  {
+    name: string;
+    abilityName: string;
+    abilityKey: string;
+    accentHex: string;
+    webHex: number;
+  }
+> = {
+  advanced: {
+    name: 'Продвинутый',
+    abilityName: 'Паутинный залп',
+    abilityKey: 'G',
+    accentHex: '#ef4444',
+    webHex: 0xf4f7fb,
+  },
+  symbiote: {
+    name: 'Симбиот',
+    abilityName: 'Удар симбиота',
+    abilityKey: 'G',
+    accentHex: '#a855f7',
+    webHex: 0x1c1926,
+  },
+  miles: {
+    name: 'Майлз',
+    abilityName: 'Веном-разряд',
+    abilityKey: 'G',
+    accentHex: '#38bdf8',
+    webHex: 0xf1f5f9,
+  },
+};
+
 export const DEFAULT_SETTINGS: GameSettings = {
   graphics: {
-    quality: 'medium',
+    quality: 'high',
     timeOfDay: 'sunset',
     weather: 'clear',
+    colorGrade: 'cinema',
     shadows: true,
     reflections: true,
   },
@@ -140,6 +196,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
     autoWebAnchor: true,
     muted: false,
   },
+  suit: 'advanced',
 };
 
 export const DEFAULT_PROGRESS: SavedProgress = {

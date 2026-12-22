@@ -7,13 +7,15 @@ import { SettingsModal } from './components/SettingsModal';
 import { TitleScreen } from './components/TitleScreen';
 import { SpiderManEngine } from './game/engine';
 import { loadProgress, loadSettings, saveSettings } from './game/storage';
-import type { GameOverSnapshot, GameSettings, GameState, HudSnapshot, SavedProgress } from './game/types';
+import type { GameOverSnapshot, GameSettings, GameState, HudSnapshot, SavedProgress, SuitId } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   hp: 100,
   maxHp: 100,
   stamina: 100,
   maxStamina: 100,
+  focus: 40,
+  maxFocus: 100,
   speedKmh: 0,
   altitudeM: 0,
   score: 0,
@@ -25,8 +27,12 @@ const INITIAL_HUD: HudSnapshot = {
   collectiblesFound: 0,
   collectiblesTotal: 18,
   isSwinging: false,
+  isGliding: false,
   isWallRunning: false,
   isCeilingHanging: false,
+  inWindTunnel: false,
+  spiderSenseActive: false,
+  suit: 'advanced',
   hasWebAnchor: false,
   anchorScreenX: 0.5,
   anchorScreenY: 0.5,
@@ -36,8 +42,11 @@ const INITIAL_HUD: HudSnapshot = {
   toastKind: 'info',
   timeLabel: '18:00',
   weather: 'clear',
+  colorGrade: 'cinema',
   dodgeCooldown: 0,
   webZipCooldown: 0,
+  specialCooldown: 0,
+  specialMaxCooldown: 7.5,
   districtName: 'Центральная площадь',
 };
 
@@ -62,7 +71,6 @@ export default function App() {
     setIsTouchDevice(hasTouch);
   }, []);
 
-  // Mount Three.js engine exactly once
   useEffect(() => {
     if (!mountRef.current) return;
     const engine = new SpiderManEngine(mountRef.current, loadSettings(), {
@@ -97,6 +105,16 @@ export default function App() {
     engineRef.current?.updateSettings(next);
   }, []);
 
+  const handleSelectSuit = useCallback((suit: SuitId) => {
+    setSettings((prev) => {
+      const next = { ...prev, suit };
+      saveSettings(next);
+      return next;
+    });
+    setHud((prev) => ({ ...prev, suit }));
+    engineRef.current?.setSuit(suit);
+  }, []);
+
   const handleMinimapReady = useCallback((canvas: HTMLCanvasElement | null) => {
     engineRef.current?.setMinimapCanvas(canvas);
   }, []);
@@ -120,7 +138,6 @@ export default function App() {
 
   return (
     <main className="relative w-full h-full overflow-hidden bg-[#080d18]">
-      {/* Dedicated isolated WebGL canvas container */}
       <div ref={mountRef} data-testid="game-canvas-container" className="absolute inset-0 w-full h-full" />
 
       {gameState === 'loading' && <LoadingScreen progress={loadPct} label={loadLabel} />}
@@ -129,6 +146,8 @@ export default function App() {
         <TitleScreen
           progress={progress}
           collectiblesTotal={hud.collectiblesTotal}
+          suit={settings.suit}
+          onSelectSuit={handleSelectSuit}
           onPlay={() => engineRef.current?.startNewGame()}
           onOpenGraphics={() => setSettingsModal('graphics')}
           onOpenControls={() => setSettingsModal('controls')}
@@ -145,6 +164,11 @@ export default function App() {
             onTogglePause={() => engineRef.current?.togglePause()}
             onCycleTime={() => engineRef.current?.cycleTimeOfDay()}
             onCycleWeather={() => engineRef.current?.cycleWeather()}
+            onCycleColorGrade={() => engineRef.current?.cycleColorGrade()}
+            onSelectSuit={handleSelectSuit}
+            onTriggerHeal={() => engineRef.current?.triggerHeal()}
+            onTriggerSpecial={() => engineRef.current?.triggerSpecial()}
+            onToggleGlide={() => engineRef.current?.toggleGlide()}
             showDesktopHint={!showMobileControls}
           />
           {showMobileControls && engineRef.current && (

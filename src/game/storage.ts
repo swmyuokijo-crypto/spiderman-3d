@@ -12,6 +12,7 @@ export function loadSettings(): GameSettings {
     return {
       graphics: { ...DEFAULT_SETTINGS.graphics, ...(parsed.graphics ?? {}) },
       controls: { ...DEFAULT_SETTINGS.controls, ...(parsed.controls ?? {}) },
+      suit: parsed.suit ?? DEFAULT_SETTINGS.suit,
     };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);
